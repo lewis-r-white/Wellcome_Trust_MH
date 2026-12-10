@@ -13,3 +13,7 @@
 *.zip
 
 data/~$*
+*.csv
+*.xlsx
+*.txt
+*.dta
