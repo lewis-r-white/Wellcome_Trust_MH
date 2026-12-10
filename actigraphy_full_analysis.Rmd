@@ -1,0 +1,609 @@
+---
+title: "Heat and Sleep Exploratory Analysis"
+output: 
+  html_document:
+    toc: true
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r,  warning=FALSE, message=FALSE}
+## Load in the packages 
+library(here)
+library(tidyverse)
+library(stargazer)
+library(forcats) # For reordering factor levels
+library(lubridate)
+library(broom)
+library(gt)
+library(flexplot)
+library(rlang)
+library(patchwork)
+library(mgcv) # for GAMs
+library(gratia)
+library(lmtest)
+library(sandwich)
+```
+
+# Introduction
+
+This exploratory analysis examines the relationship between ambient heat exposure and sleep outcomes among 176 participants across several communities in Ghana. Sleep data were collected using actigraphy over defined monitoring periods for each participant and matched with community-level wet-bulb globe temperature (WBGT) data. For each participant, we calculated the average daily maximum WBGT and the average daily minimum WBGT during their sleep monitoring period. Our primary explanatory variable is the average daily maximum WBGT, reflecting overall heat burden. To explore the impact of nighttime cooling, we included an interaction with the WBGT delta (maximum minus minimum), hypothesizing that greater overnight cooling may mitigate the effects of daytime heat on sleep.
+
+Sleep outcomes were grouped into five domains:
+
+1.  Sleep Duration (e.g., total sleep time)
+2.  Sleep Efficiency (e.g., sleep percent, sleep ratio)
+3.  Sleep Fragmentation (e.g., number and length of awakenings)
+4.  Sleep Onset (e.g., time to fall asleep)
+5.  Sleep Maintenance (e.g., time awake after sleep onset)
+
+Linear regression models were used to assess associations between temperature and each sleep outcome. Where model diagnostics indicated skewness or heteroskedasticity, log or square-root transformations were applied. Robust standard errors were used to address non-constant variance where needed. Generalized additive models (GAMs) were fit when residual plots suggested potential non-linear relationships.
+
+```{r, warning=FALSE, message=FALSE,  include = FALSE}
+## Data Preparation ---- 
+
+# ACTIGRAPHY DATA ----
+source(here("data_cleaning", "clean_actigraphy_data.R")) #combines actigraphy data to one dataset with column indicating what study participant was in
+# actigraphy_simple_full is dataset of interest
+
+# show first rows of data of actigraphy_simple_full
+
+head(actigraphy_simple_full)
+
+
+# WEATHER DATA ----
+
+# load in weather data for period of interest
+era5 <- read_csv(here("data", "GRAPHS-ERA5-CHIRPS", "GRAPHS-ERA5-Heatstress-Tw-1991missing.csv")) %>%
+  filter(date > as.Date("2013-01-01")) %>%
+  mutate(community = case_when(community == "AKORA/AT" ~ "AKORA",
+                               TRUE ~ community))
+
+WBGT_daily_max <- era5 %>%
+  dplyr::select(community, date, max_wbgt) %>%  # select relevant columns
+  filter(date > as.Date("2018-01-01"),
+         date < as.Date("2022-12-31"))
+
+WBGT_daily_min <- era5 %>%
+  dplyr::select(community, date, min_wbgt) %>%  # select relevant columns
+  filter(date > as.Date("2018-01-01"),
+         date < as.Date("2022-12-31"))# select relevant columns
+
+
+# COVARIATES ----
+
+graphs_covariates <- read_csv("/Users/lewiswhite/CHAP_columbia/Wellcome_Trust_MH/data/alldata_clean_for_bw_19May08.csv") %>%
+  select(mstudyid, 
+         pregchn, # total number of lifetime pregancies 
+         dob,
+         medlev,  # educational level of mother
+         married,
+         ses,
+         asset_index,
+         is_poor,
+         bmi)
+
+# # acquire length of gestational period
+
+# stress_NLE <- read_dta(here("data", "Stress_NLE.dta"))
+
+# NLE_covariates <- stress_NLE %>%
+#   # select key covariates 
+#   select(mstudyid, 
+#          GESTAGE_DAYS, #gestational age in days
+#          GESTAGE, #gestational age in weeks
+#          married, 
+#          wealthindex, # need to confirm if 1 is most or least wealthy 
+#          age, 
+#          medlev, # educational level of mother
+#          fan, # owns fan
+#          BMI, 
+#          pregchn # total number of lifetime pregancies 
+#          ) %>%
+#   rename(gestage_days = GESTAGE_DAYS)
+
+```
+
+```{r, warning=FALSE, message=FALSE}
+actigraphy_with_temp <- actigraphy_simple_full %>%
+  rowwise() %>%  # Process each row individually
+  
+  # Calculate average temperatures (daily min and max) over study period
+  mutate(
+    avg_max_temp = WBGT_daily_max %>%
+      filter(
+        community == community,  # Match the community
+        date >= Start.Date & date <= End.Date  # Filter by date range
+      ) %>%
+      summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%  # Calculate mean temperature between the start date and end date (for just one night study, this would be a two day average)
+      pull(mean_temp)  # Extract the mean value
+  ) %>% 
+  mutate(
+    avg_min_temp = WBGT_daily_min %>%
+      filter(
+        community == community,  # Match the community
+        date >= Start.Date & date <= End.Date  # Filter by date range
+      ) %>%
+      summarise(mean_temp = mean(min_wbgt, na.rm = TRUE)) %>%  # Calculate mean temperature between the start date and end date (for just one night study, this would be a two day average)
+      pull(mean_temp)) %>% # Extract the mean value
+  ungroup() %>% # Remove row-wise grouping 
+  filter(!is.na(avg_max_temp)) %>% # remove NA community or participants where no temp data for community
+
+  # add in temperature delta calculations ----
+  mutate(temp_delta = avg_max_temp - avg_min_temp, # difference in average max/min temp over sleep study
+         
+         high_max = avg_max_temp > median(avg_max_temp, na.rm = TRUE), #max temp for participant  is above average from study
+         
+         high_max_q3 = avg_max_temp > quantile(avg_max_temp, probs = 0.75, na.rm = TRUE), # max temp for part is above 3rd quartile
+         
+         delta_c = scale(temp_delta, center = TRUE, scale = FALSE), # center the delta so regression compares to average delta
+         
+         max_c = scale(avg_max_temp, center = TRUE, scale = FALSE), # center max temp so regression compares to average max temp
+         
+         min_c = scale(avg_min_temp, center = TRUE, scale = FALSE)) %>% # center min temp so regression compares to average max temp
+  
+  # add in the covariates ----
+  left_join(graphs_covariates) %>%
+  mutate(dob = lubridate::mdy(dob),
+         Start.Date = lubridate::ymd(Start.Date)) %>%
+  
+  # calculate age based on data of birth and survey time
+  mutate(age_at_start = time_length(interval(dob, Start.Date), unit = "years"))
+
+# hist(actigraphy_with_temp$avg_max_temp)
+# hist(actigraphy_with_temp$avg_min_temp)
+# hist(actigraphy_with_temp$max_c)
+# hist(actigraphy_with_temp$min_c)
+# hist(actigraphy_with_temp$delta_c)
+```
+
+
+```{r, warning=FALSE, message=FALSE}
+## CREATE FUNCTION THAT PLOTS REGRESSION, RESIDUAL PLOT, AND QQ PLOT ----
+perform_regression_diagnostics <- function(data, formula, plot_title = "Regression Plot") {
+  # Fit model
+  model <- lm(formula = formula, data = data)
+
+  # Extract tidy model stats
+  model_tidy <- broom::tidy(model)
+  slope <- round(model_tidy$estimate[2], 3)
+  p_val <- signif(model_tidy$p.value[2], 3)
+
+  # Extract outcome (lhs) and predictor (rhs)
+  outcome_expr <- formula[[2]]
+  predictor_expr <- formula[[3]]
+
+  # Evaluate outcome/predictor in context of data for plotting
+  outcome_vals <- eval(outcome_expr, data)
+  predictor_vals <- eval(predictor_expr, data)
+
+  # Create plotting dataframe
+  plot_df <- data.frame(
+    predictor = predictor_vals,
+    outcome = outcome_vals,
+    resids = resid(model)
+  )
+
+  # Regression plot
+  reg_plot <- ggplot(plot_df, aes(x = predictor, y = outcome)) +
+    geom_point() +
+    geom_smooth(method = "lm") +
+    theme_minimal() +
+    labs(
+      title = plot_title,
+      subtitle = paste0("Slope: ", slope, ", p = ", p_val),
+      x = deparse(predictor_expr),
+      y = deparse(outcome_expr)
+    )
+
+  # Residual plot
+  resid_plot <- ggplot(plot_df, aes(x = predictor, y = resids)) +
+  geom_point() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  theme_minimal() +
+  labs(title = "Residuals vs. Average Max Temp", x = "Average Max Temp", y = "Residual")
+
+
+  # QQ plot
+  qq_plot <- ggplot(plot_df, aes(sample = resids)) +
+    stat_qq() +
+    stat_qq_line(color = "blue") +
+    theme_minimal() +
+    labs(title = "QQ Plot of Residuals", x = "Theoretical Quantiles", y = "Sample Quantiles")
+
+
+  # Patchwork layout
+  combined_plot <- reg_plot / (resid_plot | qq_plot)
+  print(combined_plot)
+
+  # Return model invisibly
+  invisible(model)
+}
+```
+
+## Sleep Duration
+
+### Total Sleep Time
+
+Measures how long a person is asleep during the period they are in bed. \*\* Note, our numbers for total sleep time are greater than sleep onset to offset, which doesn't make sense to me.
+
+```{r,  message=FALSE, warning=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Sleep.Time..mins. ~ avg_max_temp,
+  plot_title = "Total Sleep Time vs. Average Max Temp"
+)
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Sleep.Time..mins. ~ temp_delta,
+  plot_title = "Total Sleep Time vs. Temperature Delta"
+)
+```
+
+Try heteroskedasticity robust SEs
+
+```{r,  message=FALSE, warning=FALSE}
+# UNADJUSTED REGRESSION
+# write out model
+sleep_time_model = lm(Sleep.Time..mins. ~ avg_max_temp, data = actigraphy_with_temp)
+
+# try cluster robust SEs
+coeftest(sleep_time_model, vcov = vcovHC(sleep_time_model, type = "HC1"))
+
+
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Time..mins. ~ delta_c * max_c + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+
+
+
+
+
+
+
+
+
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Time..mins. ~ delta_c * max_c + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp) # delta centered and max temp centered 
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Time..mins. ~ delta_c * high_max_q3 + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp) # delta centered and dichotomized high temp at third quartile of max temp
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Time..mins. ~ delta_c * min_c + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp) # delta centered and min temp
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+
+
+## ADJUSTED REGRESSION
+no_interaction_model <- lm(Sleep.Time..mins. ~ min_c + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp) #just min temp
+
+coeftest(no_interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+Linear regression appropriate. Result Significant.
+
+## Sleep Efficiency
+
+### Sleep Percent
+
+Measures total time in bed actually spent in sleep.
+
+```{r, warning=FALSE, message=FALSE}
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula = Sleep.Percent ~ avg_max_temp,
+  plot_title = "Sleep Percent vs. Average Max Temp"
+)
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Sleep.Percent ~ temp_delta,
+  plot_title = "Sleep Percent vs. Temperature Delta"
+)
+```
+
+
+```{r,  message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Percent ~ delta_c * max_c + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+
+### Sleep Ratio
+
+Is this the ratio of REM sleep to non-REM sleep? .
+
+```{r, warning=FALSE, message=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula = log(Sleep.Ratio) ~ avg_max_temp,
+  plot_title = "Log Sleep Ratio vs. Average Max Temp"
+)
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Sleep.Ratio ~ temp_delta,
+  plot_title = "Sleep Ratio vs. Temperature Delta"
+)
+```
+
+```{r,  message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Ratio ~ delta_c * max_c + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+
+Linear regression appropriate. No association detectable.
+
+
+
+## Sleep Fragmentation
+
+### Number of Awakenings
+
+Number of times a participant awoke during their night of sleep.
+
+```{r, warning=FALSE, message=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula = Number.of.Awakenings ~ avg_max_temp,
+  plot_title = "Number of Awakenings vs. Average Max Temp"
+)
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Number.of.Awakenings ~ temp_delta,
+  plot_title = "Number of Awakenings vs. Temperature Delta"
+)
+```
+
+```{r,  message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Number.of.Awakenings ~ delta_c * max_c + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+
+No association detectable.
+
+### Mean Awakening Mins
+
+Average length of time participant was awake during an awakening.
+
+```{r, warning=FALSE, message=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula = log(Mean.Awakening..mins.) ~ avg_max_temp,
+  plot_title = "Mean Awakening Mins vs. Average Max Temp"
+)
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Mean.Awakening..mins. ~ temp_delta,
+  plot_title = "Mean Awakening Mins vs. Temperature Delta"
+)
+```
+
+```{r,  message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Mean.Awakening..mins. ~ delta_c * max_c + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+No association detectable. Slope equivalent to a few seconds.
+
+### Wake Time Mins
+
+Total amount of time a participant was awake during their night sleep.
+
+```{r, warning=FALSE, message=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula = (Wake.Time..mins.) ~ avg_max_temp,
+  plot_title = "Wake Time Mins vs. Average Max Temp"
+)
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Wake.Time..mins. ~ temp_delta,
+  plot_title = "Wake Time Mins vs. Temperature Delta"
+)
+```
+
+```{r,  message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Wake.Time..mins. ~ delta_c * max_c + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+No association detectable.
+
+## Sleep Onset
+
+Time it takes to fall asleep, from the moment a participant turns off the lights or goes to bed, until they enter any stage of sleep
+
+```{r, warning=FALSE, message=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp, 
+  formula = sqrt(Sleep.Onset.Latency..mins.) ~ avg_max_temp,
+  plot_title = "SQRT Sleep Onset Latency Mins vs. Average Max Temp"
+)
+
+## Diagnostic plots suggest some curve
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  sqrt(Sleep.Onset.Latency..mins.) ~ temp_delta,
+  plot_title = "SQRT Sleep Onset Latency Mins vs. Temperature Delta"
+)
+
+
+
+
+## GAM
+# compare to GAM
+gam_model <- gam(sqrt(Sleep.Onset.Latency..mins.) ~ s(avg_max_temp), data = actigraphy_with_temp)
+
+ggplot(actigraphy_with_temp, aes(x = avg_max_temp, y = sqrt(Sleep.Onset.Latency..mins.))) +
+  geom_point() +
+  geom_smooth(method = "gam", formula = y ~ s(x)) +
+  theme_minimal()
+
+summary(gam_model)
+
+
+gam_model_interaction <- gam(
+  sqrt(Sleep.Onset.Latency..mins.) ~ te(delta_c, max_c) + age_at_start + bmi + ses,
+  data = actigraphy_with_temp
+)
+
+summary(gam_model_interaction)
+
+vis.gam(gam_model_interaction, view = c("delta_c", "max_c"), plot.type = "contour")
+```
+
+
+## Sleep Maintenance
+
+### Wake Onset to Offset (is this WASO)
+
+Time spent awake after sleep onset. So time spent awake during the night until final awakening.
+
+```{r, warning=FALSE, message=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula = Wake.Onset.to.Offset..mins. ~ avg_max_temp,
+  plot_title = "Wake.Onset.to.Offset..mins. vs. Average Max Temp"
+)
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Wake.Onset.to.Offset..mins. ~ temp_delta,
+  plot_title = "Wake Onset to Offset Mins vs. Temperature Delta"
+)
+
+```
+
+
+```{r,  message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Wake.Onset.to.Offset..mins. ~ delta_c * max_c + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+
+No association detectable.
+
+### Time Onset to Offset
+
+Time between falling asleep and final awakening (both sleep and wake time between these moments).
+
+```{r, warning=FALSE, message=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula = Time.Onset.to.Offset..mins. ~ avg_max_temp,
+  plot_title = "Time.Onset.to.Offset..mins. vs. Average Max Temp"
+)
+
+## fairly linear I would say
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Time.Onset.to.Offset..mins. ~ temp_delta,
+  plot_title = "Time Onset to Offset Mins vs. Temperature Delta"
+)
+```
+
+Try heteroskedasticity robust SEs
+
+```{r,  message=FALSE, warning=FALSE}
+# write out model
+time_onset_offset_model = lm(Time.Onset.to.Offset..mins. ~ avg_max_temp, data = actigraphy_with_temp)
+
+# try cluster robust SEs
+coeftest(time_onset_offset_model, vcov = vcovHC(time_onset_offset_model, type = "HC1"))
+```
+
+```{r,  message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Time.Onset.to.Offset..mins. ~ delta_c * max_c + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+
+Very similar to total sleep time plot. Linear with some fanning in residuals. Significant association with temperature.
+
+### Sleep Percent Onset to Offset
+
+```{r, warning=FALSE, message=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula = Sleep.Percent.Onset.to.Offset ~ avg_max_temp,
+  plot_title = "Sleep Percent Onset to Offset vs. Average Max Temp"
+)
+
+# Some heteroskedascity 
+
+# Re-try regression without outlier 
+perform_regression_diagnostics(
+  data = actigraphy_with_temp %>% filter(Sleep.Percent.Onset.to.Offset > 40),
+  formula = Sleep.Percent.Onset.to.Offset ~ avg_max_temp,
+  plot_title = "Sleep Percent Onset to Offset vs. Average Max Temp"
+)
+
+
+perform_regression_diagnostics(
+  data =  actigraphy_with_temp %>% filter(Sleep.Percent.Onset.to.Offset > 40),
+  formula =  Sleep.Percent.Onset.to.Offset ~ temp_delta,
+  plot_title = "Sleep Percent Onset to Offset vs. Temperature Delta"
+)
+
+```
+
+```{r,  message=FALSE, warning=FALSE}
+## ADJUSTED REG RESSION
+interaction_model <- lm(Sleep.Percent.Onset.to.Offset ~ delta_c * max_c + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+# Conclusions
+
+Remaining questions:
+
+1.  What is sleep ratio?
+2.  How is sleep percentage calculated?
+3.  Distribution of sleep onset latency is either extremely short across cohort or there is error with measurement. What to do with this?

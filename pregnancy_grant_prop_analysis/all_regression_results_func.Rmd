@@ -1,6 +1,6 @@
 
 ---
-title: "Comparison of GRAPHS WBGT wide data to Cascade's Tw WBGT data"
+title: "Unadjusted regressions for all temp metrics"
 output: html_document
 date: "2024-12-10"
 ---
@@ -28,19 +28,22 @@ library(brant) # test proportional odds assumption for ordinal logistic regressi
 ## override mass::select and use dplyr as default
 select <- dplyr::select 
 
-source(here("clean_stress_data.R")) # pss_recode and crisis_recode and the output datasets of interest
+source(here("data_cleaning", "clean_stress_data.R")) # pss_recode and crisis_recode and the output datasets of interest
 
 era5 <- read_csv(here("data", "GRAPHS-ERA5-CHIRPS", "GRAPHS-ERA5-Heatstress-Tw-1991missing.csv")) %>%
   filter(date > as.Date("2013-01-01")) %>%
   mutate(community = case_when(community == "AKORA/AT" ~ "AKORA",
                                TRUE ~ community))
 
+WBGT_daily_max <- era5 %>%
+  dplyr::select(community, date, max_wbgt)  # select relevant columns
+
 
 ```
 
 # PSS
 
-```{r}
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
 # LOAD THE PSS DATA
 pss_simple <- pss_recode %>% 
   select(mstudyid, survey_datetime, PSS4, datdeliv:survey_pre_post_birth, gestage_days, married, wealthindex, age, medlev, fan, pregchn) %>% # select variables of interest 
@@ -62,32 +65,32 @@ calc_custom_temp_avg <- function(stress_data, temp_data) {
     mutate(
       # Temperature on the day of the survey
       avg_temp_day_of_survey = temp_data %>%
-        filter(community == vname, time == survey_date) %>%
-        summarise(mean_temp = mean(twx, na.rm = TRUE)) %>%
+        filter(community == vname, date == survey_date) %>%
+        summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%
         pull(mean_temp),
       
       # Temperature the day before the survey
       avg_temp_day_before_survey = temp_data %>%
-        filter(community == vname, time == survey_date - 1) %>%
-        summarise(mean_temp = mean(twx, na.rm = TRUE)) %>%
+        filter(community == vname, date == survey_date - 1) %>%
+        summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%
         pull(mean_temp),
       
       # Average temperature for the week before the survey
       avg_temp_week_before_survey = temp_data %>%
-        filter(community == vname, time >= survey_date - 7 & time < survey_date) %>%
-        summarise(mean_temp = mean(twx, na.rm = TRUE)) %>%
+        filter(community == vname, date >= survey_date - 7 & date < survey_date) %>%
+        summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%
         pull(mean_temp),
       
       # Average temperature for the 3 months before the survey
       avg_temp_3_months_before = temp_data %>%
-        filter(community == vname, time >= survey_date - 90 & time < survey_date) %>%
-        summarise(mean_temp = mean(twx, na.rm = TRUE)) %>%
+        filter(community == vname, date >= survey_date - 90 & date < survey_date) %>%
+        summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%
         pull(mean_temp),
       
       # Average temperature for the 6 months before the survey
       avg_temp_6_months_before = temp_data %>%
-        filter(community == vname, time >= survey_date - 180 & time < survey_date) %>%
-        summarise(mean_temp = mean(twx, na.rm = TRUE)) %>%
+        filter(community == vname, date >= survey_date - 180 & date < survey_date) %>%
+        summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%
         pull(mean_temp),
       
       ## TRIMESTER TEMP CALCULATIONS
@@ -103,45 +106,45 @@ calc_custom_temp_avg <- function(stress_data, temp_data) {
       avg_temp_pre_conception = temp_data %>%
         filter(
           community == vname,
-          time >= conception_date - 60 & time < conception_date
+          date >= conception_date - 60 & date < conception_date
         ) %>%
-        summarise(mean_temp = mean(twx, na.rm = TRUE)) %>%
+        summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%
         pull(mean_temp),
       
       # First trimester temperature average
       avg_temp_first_trimester = temp_data %>%
         filter(
           community == vname,
-          time >= conception_date & time < conception_date + 90
+          date >= conception_date & date < conception_date + 90
         ) %>%
-        summarise(mean_temp = mean(twx, na.rm = TRUE)) %>%
+        summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%
         pull(mean_temp),
       
       # Second trimester temperature average
       avg_temp_second_trimester = temp_data %>%
         filter(
           community == vname,
-          time >= conception_date + 91 & time < conception_date + 180
+          date >= conception_date + 91 & date < conception_date + 180
         ) %>%
-        summarise(mean_temp = mean(twx, na.rm = TRUE)) %>%
+        summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%
         pull(mean_temp),
       
       # Third trimester temperature average
       avg_temp_third_trimester = temp_data %>%
         filter(
           community == vname,
-          time >= conception_date + 181 & time <= survey_date # only include up until the survey time
+          date >= conception_date + 181 & date <= survey_date # only include up until the survey time
         ) %>%
-        summarise(mean_temp = mean(twx, na.rm = TRUE)) %>%
+        summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%
         pull(mean_temp),
      
        # Average temperature across the entire pregnancy
       avg_temp_entire_pregnancy = temp_data %>%
         filter(
           community == vname,  
-          time >= conception_date & time <= survey_date  # Filter pregnancy period estimated as 280 days before delivery. Only include up until the survey time. 
+          date >= conception_date & date <= survey_date  # Filter pregnancy period estimated as 280 days before delivery. Only include up until the survey time. 
         ) %>%
-        summarise(mean_temp = mean(twx, na.rm = TRUE)) %>%
+        summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%
         pull(mean_temp)  
       
     ) %>%
@@ -149,17 +152,17 @@ calc_custom_temp_avg <- function(stress_data, temp_data) {
 }
 
 # Add custom periods
-pss_simple_custom_lags <- calc_custom_temp_avg(pss_simple, WBT_daily_max)
+pss_simple_custom_lags <- calc_custom_temp_avg(pss_simple, WBGT_daily_max)
 ```
 
 ```{r, echo=FALSE, message = FALSE, warning=FALSE}
 # Define models for PSS4
 wbt_daily_max_models_pss_renamed <- list(
-  lm(PSS4 ~ `Average Temp Entire Pregnancy`, data = pss_simple_custom_lags_renamed),
-  lm(PSS4 ~ `Average Temp Pre-Conception`, data = pss_simple_custom_lags_renamed),
-  lm(PSS4 ~ `Average Temp First Trimester`, data = pss_simple_custom_lags_renamed),
-  lm(PSS4 ~ `Average Temp Second Trimester`, data = pss_simple_custom_lags_renamed),
-  lm(PSS4 ~ `Average Temp Third Trimester`, data = pss_simple_custom_lags_renamed)
+  lm(PSS4 ~ avg_temp_entire_pregnancy, data = pss_simple_custom_lags),
+  lm(PSS4 ~ avg_temp_pre_conception, data = pss_simple_custom_lags),
+  lm(PSS4 ~ avg_temp_first_trimester, data = pss_simple_custom_lags),
+  lm(PSS4 ~ avg_temp_second_trimester, data = pss_simple_custom_lags),
+  lm(PSS4 ~ avg_temp_third_trimester, data = pss_simple_custom_lags)
 )
 # Display model summaries for PSS4
 stargazer(wbt_daily_max_models_pss_renamed, type = "text", title = "Regression Results: PSS vs. WBT Temperatures",
@@ -180,14 +183,12 @@ stargazer(wbt_daily_max_models_pss_renamed, type = "text", title = "Regression R
 
 ### FUNCTION LOOP
 
-```{r}
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
 metrics <- c(
   "max_hi", "max_wbgt", "max_tw", "max_t2mC",
   "min_hi", "min_wbgt", "min_tw", "min_t2mC",
   "mean_hi", "mean_wbgt", "mean_tw", "mean_t2mC"
 )
-
-
 
 
 calc_custom_temp_avg <- function(stress_data, temp_data, metric) {
@@ -288,18 +289,16 @@ calc_custom_temp_avg <- function(stress_data, temp_data, metric) {
 }
 
 
+## APPLY FUNCTIONS TO RUN ALL COMBINATIONS OF REGRESSIONS
 
-
-
+regression_results_day_based <- list() # initialize empty list
+regression_results_pregnancy_based <- list() # initialize empty list
 
 for (metric in metrics) {
-  message("Processing metric: ", metric)
-  
-  # Calculate custom temperature averages
+  message("Processing metric (time-window): ", metric)
   stress_data_with_temp <- calc_custom_temp_avg(pss_simple, era5, metric)
-  
-  # Fit unadjusted regressions for the metric
-  models <- list(
+
+  regression_results_day_based[[metric]] <- list(
     lm(PSS4 ~ avg_temp_day_of_survey, data = stress_data_with_temp),
     lm(PSS4 ~ avg_temp_day_before_survey, data = stress_data_with_temp),
     lm(PSS4 ~ avg_temp_week_before_survey, data = stress_data_with_temp),
@@ -307,64 +306,40 @@ for (metric in metrics) {
     lm(PSS4 ~ avg_temp_3_months_before, data = stress_data_with_temp),
     lm(PSS4 ~ avg_temp_6_months_before, data = stress_data_with_temp)
   )
-  
-  # Save results for the current metric
-  regression_results[[metric]] <- models
-}
 
-
-
-
-# Example using stargazer
-for (metric in metrics) {
-  models <- regression_results[[metric]]
-  stargazer(models, type = "text", title = paste("Regression Results for", trimws(gsub("_", " ", metric))),
-            column.labels = c("Day of Survey", "Day Before Survey", "Week Before Survey", "Month Before Survey", 
-                              "3 Months Before Survey", "6 Months Before Survey"),
-            dep.var.labels = "Perceived Stress Score", 
-            omit.stat = c("f", "ser"), 
-            no.space = TRUE, digits = 2,
-            star.cutoffs = c(0.05, 0.01, 0.001))
-}
-
-
-
-
-
-for (metric in metrics) {
-  message("Processing metric: ", metric)
-  
-  # Calculate custom temperature averages
-  stress_data_with_temp <- calc_custom_temp_avg(pss_simple, era5, metric)
-  
-  # Fit unadjusted regressions for the metric
-  models <- list(
+  message("Processing metric (pregnancy-period): ", metric)
+  regression_results_pregnancy_based[[metric]] <- list(
     lm(PSS4 ~ avg_temp_entire_pregnancy, data = stress_data_with_temp),
     lm(PSS4 ~ avg_temp_pre_conception, data = stress_data_with_temp),
     lm(PSS4 ~ avg_temp_first_trimester, data = stress_data_with_temp),
     lm(PSS4 ~ avg_temp_second_trimester, data = stress_data_with_temp),
     lm(PSS4 ~ avg_temp_third_trimester, data = stress_data_with_temp)
   )
-  
-  # Save results for the current metric
-  regression_results[[metric]] <- models
 }
 
 
-# Example using stargazer
 for (metric in metrics) {
-  models <- regression_results[[metric]]
-  stargazer(models, type = "text", title = paste("Regression Results for", trimws(gsub("_", " ", metrics))),
-            column.labels = c("Entire Pregnancy", "Day of Survey", "Pre-Conception", 
-                              "First Trimester", "Second Trimester", "Third Trimester"),
+  stargazer(regression_results_day_based[[metric]], type = "text",
+            title = paste("Day-Based Regression Results for", gsub("_", " ", metric)),
+            column.labels = c("Day of Survey", "Day Before", "Week Before", "Month Before", "3 Months", "6 Months"),
             dep.var.labels = "Perceived Stress Score", 
             omit.stat = c("f", "ser"), 
             no.space = TRUE, digits = 2,
             star.cutoffs = c(0.05, 0.01, 0.001))
 }
 
+for (metric in metrics) {
+  stargazer(regression_results_pregnancy_based[[metric]], type = "text",
+            title = paste("Pregnancy-Based Regression Results for", gsub("_", " ", metric)),
+            column.labels = c("Entire Preg.", "Pre-Conception", "Trimester 1", "Trimester 2", "Trimester 3"),
+            dep.var.labels = "Perceived Stress Score",
+            omit.stat = c("f", "ser"), 
+            no.space = TRUE, digits = 2,
+            star.cutoffs = c(0.05, 0.01, 0.001))
+}
 
 ```
+
 
 
 # Crysis 
@@ -382,60 +357,10 @@ crisis_simple <- crisis_recode %>%
   select(-c(crireadneg:crikidneg)) %>%
   mutate(survey_date = as.Date(survey_datetime))  # Extract the date part of survey_datetime
 
-
-
-
-# Initialize an empty list to store results
-regression_results_polr <- list()
-
-# Loop through each metric
-for (metric in metrics) {
-  message("Processing metric: ", metric)
-  
-  # Calculate custom temperature averages
-  stress_data_with_temp <- calc_custom_temp_avg(crisis_simple, era5, metric)
-  
-  # Fit ordered logistic regressions for the metric
-  models <- list(
-    polr(formula = sum_nds_category ~ avg_temp_day_of_survey, data = stress_data_with_temp, method = "logistic"),
-    polr(formula = sum_nds_category ~ avg_temp_day_before_survey, data = stress_data_with_temp, method = "logistic"),
-    polr(formula = sum_nds_category ~ avg_temp_week_before_survey, data = stress_data_with_temp, method = "logistic"),
-    polr(formula = sum_nds_category ~ avg_temp_month_before_survey, data = stress_data_with_temp, method = "logistic"),
-    polr(formula = sum_nds_category ~ avg_temp_3_months_before, data = stress_data_with_temp, method = "logistic"),
-    polr(formula = sum_nds_category ~ avg_temp_6_months_before, data = stress_data_with_temp, method = "logistic")
-  )
-  
-  # Save results for the current metric
-  regression_results_polr[[metric]] <- models
-}
-
-
-
-
 ```
 
 
-
-```{r}
-stress_data_with_max_hi <- calc_custom_temp_avg(crisis_simple, era5, "max_hi")
-
-m <- polr(sum_nds_category ~ avg_temp_day_of_survey, data = stress_data_with_max_hi, Hess=TRUE)
-
-summary(m)
-
-ctable <- coef(summary(m))
-
-## calculate and store p values
-p <- pnorm(abs(ctable[, "t value"]), lower.tail = FALSE) * 2
-
-## combined table
-ctable <- cbind(ctable, "p value" = p)
-ctable
-```
-
-
-
-```{r}
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
 # List to store regression results and p-values
 regression_results <- list()
 
@@ -504,6 +429,17 @@ filtered_results <- final_results %>%
 
   # add significant indicator
   mutate(significant = ifelse(p.Value < 0.05, 1, 0)) 
+
+
+filtered_results %>% 
+  mutate(Coefficient = round(Coefficient, 3),
+         Std..Error = round(Std..Error, 3),
+         t.Value = round(t.Value, 3),
+         p.Value = round(p.Value, 3),
+         odds_ratio = round(odds_ratio, 3)) %>%
+  mutate(p.Value = ifelse(p.Value == 0, "<0.001", p.Value)) %>%
+  DT::datatable()
+  
 
 ```
 

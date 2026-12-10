@@ -23,9 +23,9 @@ library(forcats) # For reordering factor levels
 
 # source in code that cleans data
 
-source(here("clean_stress_data.R")) # pss_recode and crisis_recode and the output datasets of interest
+source(here("data_cleaning", "clean_stress_data.R")) # pss_recode and crisis_recode and the output datasets of interest
 
-source(here("explore_weather_data.R")) # WBT_daily_max and heat_averages are outputs of interest 
+source(here("archive", "explore_weather_data.R")) # WBT_daily_max and heat_averages are outputs of interest 
 ```
 
 ```{r, echo=FALSE, warning=FALSE, message=FALSE}

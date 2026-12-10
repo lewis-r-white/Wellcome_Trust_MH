@@ -1,0 +1,423 @@
+---
+title: "Stratified Total Sleep Time Modeling Options"
+output: 
+  html_document:
+    toc: true
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r,  warning=FALSE, message=FALSE}
+## Load in the packages 
+library(here)
+library(tidyverse)
+library(stargazer)
+library(forcats) # For reordering factor levels
+library(lubridate)
+library(broom)
+library(gt)
+library(flexplot)
+library(rlang)
+library(patchwork)
+library(mgcv) # for GAMs
+library(gratia)
+library(lmtest)
+library(sandwich)
+```
+
+# Introduction
+
+To determine modeling options, we focus on Total Sleep Time (TST), a variable shown to be significantly associated with temperature and easy to interpret.
+
+```{r, warning=FALSE, message=FALSE,include = FALSE}
+## Data Preparation ---- 
+
+# ACTIGRAPHY DATA ----
+source(here("data_cleaning", "clean_actigraphy_data.R")) #combines actigraphy data to one dataset with column indicating what study participant was in
+# actigraphy_simple_full is dataset of interest
+
+# show first rows of data of actigraphy_simple_full
+
+head(actigraphy_simple_full)
+
+
+# WEATHER DATA ----
+
+# load in weather data for period of interest
+era5 <- read_csv(here("data", "GRAPHS-ERA5-CHIRPS", "GRAPHS-ERA5-Heatstress-Tw-1991missing.csv")) %>%
+  filter(date > as.Date("2013-01-01")) %>%
+  mutate(community = case_when(community == "AKORA/AT" ~ "AKORA",
+                               TRUE ~ community))
+
+WBGT_daily_max <- era5 %>%
+  dplyr::select(community, date, max_wbgt) %>%  # select relevant columns
+  filter(date > as.Date("2018-01-01"),
+         date < as.Date("2022-12-31"))
+
+WBGT_daily_min <- era5 %>%
+  dplyr::select(community, date, min_wbgt) %>%  # select relevant columns
+  filter(date > as.Date("2018-01-01"),
+         date < as.Date("2022-12-31"))# select relevant columns
+
+
+# COVARIATES ----
+
+graphs_covariates <- read_csv("/Users/lewiswhite/CHAP_columbia/Wellcome_Trust_MH/data/alldata_clean_for_bw_19May08.csv") %>%
+  select(mstudyid, 
+         pregchn, # total number of lifetime pregancies 
+         dob,
+         medlev,  # educational level of mother
+         married,
+         ses,
+         asset_index,
+         is_poor,
+         bmi)
+
+# # acquire length of gestational period
+
+# stress_NLE <- read_dta(here("data", "Stress_NLE.dta"))
+
+# NLE_covariates <- stress_NLE %>%
+#   # select key covariates 
+#   select(mstudyid, 
+#          GESTAGE_DAYS, #gestational age in days
+#          GESTAGE, #gestational age in weeks
+#          married, 
+#          wealthindex, # need to confirm if 1 is most or least wealthy 
+#          age, 
+#          medlev, # educational level of mother
+#          fan, # owns fan
+#          BMI, 
+#          pregchn # total number of lifetime pregancies 
+#          ) %>%
+#   rename(gestage_days = GESTAGE_DAYS)
+
+```
+
+```{r, warning=FALSE, message=FALSE}
+actigraphy_with_temp <- actigraphy_simple_full %>%
+  rowwise() %>%  # Process each row individually
+  
+  # Calculate average temperatures (daily min and max) over study period
+  mutate(
+    avg_max_temp = WBGT_daily_max %>%
+      filter(
+        community == community,  # Match the community
+        date >= Start.Date & date <= End.Date  # Filter by date range
+      ) %>%
+      summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%  # Calculate mean temperature between the start date and end date (for just one night study, this would be a two day average)
+      pull(mean_temp)  # Extract the mean value
+  ) %>% 
+  mutate(
+    avg_min_temp = WBGT_daily_min %>%
+      filter(
+        community == community,  # Match the community
+        date >= Start.Date & date <= End.Date  # Filter by date range
+      ) %>%
+      summarise(mean_temp = mean(min_wbgt, na.rm = TRUE)) %>%  # Calculate mean temperature between the start date and end date (for just one night study, this would be a two day average)
+      pull(mean_temp)) %>% # Extract the mean value
+  ungroup() %>% # Remove row-wise grouping 
+  filter(!is.na(avg_max_temp)) %>% # remove NA community or participants where no temp data for community
+
+  # add in temperature delta calculations ----
+  mutate(temp_delta = avg_max_temp - avg_min_temp, # difference in average max/min temp over sleep study
+         
+         high_max = avg_max_temp > median(avg_max_temp, na.rm = TRUE), #max temp for participant  is above average from study
+         
+         high_max_q3 = avg_max_temp > quantile(avg_max_temp, probs = 0.75, na.rm = TRUE), # max temp for part is above 3rd quartile
+         
+         high_min = avg_min_temp > median(avg_min_temp, na.rm = TRUE), #min temp for participant  is above average from study
+         
+         high_min_q3 = avg_min_temp > quantile(avg_min_temp, probs = 0.75, na.rm = TRUE), # max temp for part is above 3rd quartile
+         
+         delta_c = scale(temp_delta, center = TRUE, scale = FALSE), # center the delta so regression compares to average delta
+         
+         max_c = scale(avg_max_temp, center = TRUE, scale = FALSE), # center max temp so regression compares to average max temp
+         
+         min_c = scale(avg_min_temp, center = TRUE, scale = FALSE)) %>% # center min temp so regression compares to average max temp
+  
+  # add in the covariates ----
+  left_join(graphs_covariates) %>%
+  mutate(dob = lubridate::mdy(dob),
+         Start.Date = lubridate::ymd(Start.Date)) %>%
+  
+  # calculate age based on data of birth and survey time
+  mutate(age_at_start = time_length(interval(dob, Start.Date), unit = "years"))
+
+# hist(actigraphy_with_temp$avg_max_temp)
+# hist(actigraphy_with_temp$avg_min_temp)
+# hist(actigraphy_with_temp$max_c)
+# hist(actigraphy_with_temp$min_c)
+# hist(actigraphy_with_temp$delta_c)
+```
+
+Note on Centering: To improve interpretation of interaction terms, I centered the continuous variables used in interaction models: delta_c, max_c, and min_c. This means each represents deviations from the average value in the sample, allowing the main effect of one variable (e.g., min_c) to be interpreted as its effect when the other variable in the interaction (delta_c) is at its average.
+
+```{r, warning=FALSE, message=FALSE}
+## CREATE FUNCTION THAT PLOTS REGRESSION, RESIDUAL PLOT, AND QQ PLOT ----
+perform_regression_diagnostics <- function(data, formula, plot_title = "Regression Plot") {
+  # Fit model
+  model <- lm(formula = formula, data = data)
+
+  # Extract tidy model stats
+  model_tidy <- broom::tidy(model)
+  slope <- round(model_tidy$estimate[2], 3)
+  p_val <- signif(model_tidy$p.value[2], 3)
+
+  # Extract outcome (lhs) and predictor (rhs)
+  outcome_expr <- formula[[2]]
+  predictor_expr <- formula[[3]]
+
+  # Evaluate outcome/predictor in context of data for plotting
+  outcome_vals <- eval(outcome_expr, data)
+  predictor_vals <- eval(predictor_expr, data)
+
+  # Create plotting dataframe
+  plot_df <- data.frame(
+    predictor = predictor_vals,
+    outcome = outcome_vals,
+    resids = resid(model)
+  )
+
+  # Regression plot
+  reg_plot <- ggplot(plot_df, aes(x = predictor, y = outcome)) +
+    geom_point() +
+    geom_smooth(method = "lm") +
+    theme_minimal() +
+    labs(
+      title = plot_title,
+      subtitle = paste0("Slope: ", slope, ", p = ", p_val),
+      x = deparse(predictor_expr),
+      y = deparse(outcome_expr)
+    )
+
+  # Residual plot
+  resid_plot <- ggplot(plot_df, aes(x = predictor, y = resids)) +
+  geom_point() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  theme_minimal() +
+  labs(title = "Residuals vs. Average Max Temp", x = "Average Max Temp", y = "Residual")
+
+
+  # QQ plot
+  qq_plot <- ggplot(plot_df, aes(sample = resids)) +
+    stat_qq() +
+    stat_qq_line(color = "blue") +
+    theme_minimal() +
+    labs(title = "QQ Plot of Residuals", x = "Theoretical Quantiles", y = "Sample Quantiles")
+
+
+  # Patchwork layout
+  combined_plot <- reg_plot / (resid_plot | qq_plot)
+  print(combined_plot)
+
+  # Return model invisibly
+  invisible(model)
+}
+```
+
+## Total Sleep Time
+
+Measures how long a person is asleep during the period they are in bed.
+
+```{r,  message=FALSE, warning=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Sleep.Time..mins. ~ avg_max_temp,
+  plot_title = "Total Sleep Time vs. Average Max Temp"
+)
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Sleep.Time..mins. ~ avg_min_temp,
+  plot_title = "Total Sleep Time vs. Temperature Delta"
+)
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Sleep.Time..mins. ~ temp_delta,
+  plot_title = "Total Sleep Time vs. Temperature Delta"
+)
+```
+
+
+```{r}
+# Stratify data based on median max temp
+max_temp_median_cutoff <- quantile(actigraphy_with_temp$avg_max_temp, 0.5, na.rm = TRUE)
+
+low_max_temp_median_cutoff <- actigraphy_with_temp %>%
+  filter(avg_max_temp <= max_temp_median_cutoff)
+
+high_max_temp_median_cutoff <- actigraphy_with_temp %>%
+  filter(avg_max_temp > max_temp_median_cutoff)
+
+
+# Stratify data based on Q3 max temp
+max_temp_q3_cutoff <- quantile(actigraphy_with_temp$avg_max_temp, 0.75, na.rm = TRUE)
+
+low_max_temp_q3_cutoff <- actigraphy_with_temp %>%
+  filter(avg_max_temp <= max_temp_q3_cutoff)
+
+high_max_temp_q3_cutoff <- actigraphy_with_temp %>%
+  filter(avg_max_temp > max_temp_q3_cutoff)
+
+
+# Stratify data based on median min temp
+min_temp_median_cutoff <- quantile(actigraphy_with_temp$avg_min_temp, 0.5, na.rm = TRUE)
+
+low_min_temp_median_cutoff <- actigraphy_with_temp %>%
+  filter(avg_min_temp <= min_temp_median_cutoff)
+
+high_min_temp_median_cutoff <- actigraphy_with_temp %>%
+  filter(avg_min_temp > min_temp_median_cutoff)
+
+
+# Stratify data based on Q3 min temp
+min_temp_q3_cutoff <- quantile(actigraphy_with_temp$avg_min_temp, 0.75, na.rm = TRUE)
+
+low_min_temp_q3_cutoff <- actigraphy_with_temp %>%
+  filter(avg_min_temp <= min_temp_q3_cutoff)
+
+high_min_temp_q3_cutoff <- actigraphy_with_temp %>%
+  filter(avg_min_temp > min_temp_q3_cutoff)
+
+```
+
+### Option 2: Max Temp Dichotimized at Median \* Delta
+
+```{r}
+# Delta effect in lower half of temp
+model_low_median_max_tamp <- lm(Sleep.Time..mins. ~ delta_c + age_at_start + bmi + ses, data = low_max_temp_median_cutoff)
+
+coeftest(model_low_median_max_tamp, vcov = vcovHC(model_low_median_max_tamp, type = "HC1"))
+
+
+# Delta effect in top half of temp
+model_high_median_max_tamp <- lm(Sleep.Time..mins. ~ delta_c + age_at_start + bmi + ses, data = high_max_temp_median_cutoff)
+
+coeftest(model_high_median_max_tamp, vcov = vcovHC(model_high_median_max_tamp, type = "HC1"))
+
+```
+
+
+```{r}
+# Add group label column
+low_max_temp_median_cutoff$group <- "Below Median"
+high_max_temp_median_cutoff$group <- "Above Median"
+
+#combine data with label
+combined_max_median_cutoff <- bind_rows(low_max_temp_median_cutoff, high_max_temp_median_cutoff)
+
+# plot showing regression line for above/below
+ggplot(combined_max_median_cutoff, aes(x = delta_c, y = Sleep.Time..mins., color = group)) +
+  geom_point(alpha = 0.8) +
+  geom_smooth(method = "lm", se = FALSE) +
+  theme_minimal() +
+  labs(title = "Effect of Cooling (Delta) on Sleep by Max Temp Group",
+       x = "Centered Delta", y = "Total Sleep Time (mins)")
+```
+
+
+### Option 3: Max Temp Dichotimized at Third Quartile \* Delta
+
+```{r}
+# Delta effect in lower 75% of temp
+model_low_q3_max_tamp <- lm(Sleep.Time..mins. ~ delta_c + age_at_start + bmi + ses, data = low_max_temp_q3_cutoff)
+
+coeftest(model_low_q3_max_tamp, vcov = vcovHC(model_low_q3_max_tamp, type = "HC1"))
+
+
+# Delta effect in top 25% of temp
+model_high_q3_max_tamp <- lm(Sleep.Time..mins. ~ delta_c + age_at_start + bmi + ses, data = high_max_temp_q3_cutoff)
+
+coeftest(model_high_q3_max_tamp, vcov = vcovHC(model_high_q3_max_tamp, type = "HC1"))
+```
+
+```{r}
+# Add group label column
+low_max_temp_q3_cutoff$group <- "Below Q3"
+high_max_temp_q3_cutoff$group <- "Above Q3"
+
+#combine data with label
+combined_max_q3_cutoff <- bind_rows(low_max_temp_q3_cutoff, high_max_temp_q3_cutoff)
+
+# plot showing regression line for above/below
+ggplot(combined_max_q3_cutoff, aes(x = delta_c, y = Sleep.Time..mins., color = group)) +
+  geom_point(alpha = 0.8) +
+  geom_smooth(method = "lm", se = FALSE) +
+  theme_minimal() +
+  labs(title = "Effect of Cooling (Delta) on Sleep by Max Temp Group",
+       x = "Centered Delta", y = "Total Sleep Time (mins)")
+```
+
+
+### Option 5: Min Temp Dichotimized at Median \* Delta
+
+```{r}
+# Delta effect in lower half of temp
+model_low_median_min_tamp <- lm(Sleep.Time..mins. ~ delta_c + age_at_start + bmi + ses, data = low_min_temp_median_cutoff)
+
+coeftest(model_low_median_min_tamp, vcov = vcovHC(model_low_median_min_tamp, type = "HC1"))
+
+
+# Delta effect in top half of temp
+model_high_median_min_tamp <- lm(Sleep.Time..mins. ~ delta_c + age_at_start + bmi + ses, data = high_min_temp_median_cutoff)
+
+coeftest(model_high_median_min_tamp, vcov = vcovHC(model_high_median_min_tamp, type = "HC1"))
+```
+
+```{r}
+# Add group label column
+low_min_temp_median_cutoff$group <- "Below Median"
+high_min_temp_median_cutoff$group <- "Above Median"
+
+#combine data with label
+combined_min_median_cutoff <- bind_rows(low_min_temp_median_cutoff, high_min_temp_median_cutoff)
+
+# plot showing regression line for above/below
+ggplot(combined_min_median_cutoff, aes(x = delta_c, y = Sleep.Time..mins., color = group)) +
+  geom_point(alpha = 0.8) +
+  geom_smooth(method = "lm", se = FALSE) +
+  theme_minimal() +
+  labs(title = "Effect of Cooling (Delta) on Sleep by Min Temp Group",
+       x = "Centered Delta", y = "Total Sleep Time (mins)")
+```
+
+
+### Option 6: Min Temp Dichotimized at Third Quartile \* Delta
+
+```{r}
+# Delta effect in lower 75% of tmep
+model_low_q3_min_tamp <- lm(Sleep.Time..mins. ~ delta_c + age_at_start + bmi + ses, data = low_min_temp_q3_cutoff)
+
+coeftest(model_low_q3_min_tamp, vcov = vcovHC(model_low_q3_min_tamp, type = "HC1"))
+
+
+# Delta effect in top 25% of temp
+model_high_q3_min_tamp <- lm(Sleep.Time..mins. ~ delta_c + age_at_start + bmi + ses, data = high_min_temp_q3_cutoff)
+
+coeftest(model_high_q3_min_tamp, vcov = vcovHC(model_high_q3_min_tamp, type = "HC1"))
+```
+
+
+```{r}
+# Add group label column
+low_min_temp_q3_cutoff$group <- "Below Q3"
+high_min_temp_q3_cutoff$group <- "Above Q3"
+
+#combine data with label
+combined_min_q3_cutoff <- bind_rows(low_min_temp_q3_cutoff, high_min_temp_q3_cutoff)
+
+# plot showing regression line for above/below
+ggplot(combined_min_q3_cutoff, aes(x = delta_c, y = Sleep.Time..mins., color = group)) +
+  geom_point(alpha = 0.8) +
+  geom_smooth(method = "lm", se = FALSE) +
+  theme_minimal() +
+  labs(title = "Effect of Cooling (Delta) on Sleep by Min Temp Group",
+       x = "Centered Delta", y = "Total Sleep Time (mins)")
+```
+
+

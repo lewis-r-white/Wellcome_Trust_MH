@@ -1,0 +1,705 @@
+---
+title: "Results for ISEE Presntation on Sleep and Heat"
+output: 
+  html_document:
+    toc: true
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## Load in the packages 
+library(here)
+library(tidyverse)
+library(stargazer)
+library(forcats) # For reordering factor levels
+library(lubridate)
+library(broom)
+library(gt)
+library(flexplot)
+library(rlang)
+library(patchwork)
+library(mgcv) # for GAMs
+library(gratia)
+library(lmtest)
+library(sandwich)
+```
+
+# Introduction
+
+PLACEHOLDER TEXT
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## Data Preparation ---- 
+
+# ACTIGRAPHY DATA ----
+source(here("data_cleaning", "clean_actigraphy_data.R")) #combines actigraphy data to one dataset with column indicating what study participant was in
+# actigraphy_simple_full is dataset of interest
+
+# show first rows of data of actigraphy_simple_full
+
+head(actigraphy_simple_full)
+
+
+# WEATHER DATA ----
+
+# load in weather data for period of interest
+era5 <- read_csv(here("data", "GRAPHS-ERA5-CHIRPS", "GRAPHS-ERA5-Heatstress-Tw-1991missing.csv")) %>%
+  filter(date > as.Date("2013-01-01")) %>%
+  mutate(community = case_when(community == "AKORA/AT" ~ "AKORA",
+                               TRUE ~ community))
+
+WBGT_daily_max <- era5 %>%
+  dplyr::select(community, date, max_wbgt) %>%  # select relevant columns
+  filter(date > as.Date("2018-01-01"),
+         date < as.Date("2022-12-31"))
+
+WBGT_daily_min <- era5 %>%
+  dplyr::select(community, date, min_wbgt) %>%  # select relevant columns
+  filter(date > as.Date("2018-01-01"),
+         date < as.Date("2022-12-31"))# select relevant columns
+
+
+# COVARIATES ----
+
+graphs_covariates <- read_csv("/Users/lewiswhite/CHAP_columbia/Wellcome_Trust_MH/data/alldata_clean_for_bw_19May08.csv") %>%
+  select(mstudyid, 
+         pregchn, # total number of lifetime pregancies 
+         dob,
+         medlev,  # educational level of mother
+         married,
+         ses,
+         asset_index,
+         is_poor,
+         bmi)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+actigraphy_with_temp <- actigraphy_simple_full %>%
+  rowwise() %>%  # Process each row individually
+  
+  # Calculate average temperatures (daily min and max) over study period
+  mutate(
+    avg_max_temp = WBGT_daily_max %>%
+      filter(
+        community == community,  # Match the community
+        date >= Start.Date & date <= End.Date  # Filter by date range
+      ) %>%
+      summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%  # Calculate mean temperature between the start date and end date (for just one night study, this would be a two day average)
+      pull(mean_temp)  # Extract the mean value
+  ) %>% 
+  mutate(
+    avg_min_temp = WBGT_daily_min %>%
+      filter(
+        community == community,  # Match the community
+        date >= Start.Date & date <= End.Date  # Filter by date range
+      ) %>%
+      summarise(mean_temp = mean(min_wbgt, na.rm = TRUE)) %>%  # Calculate mean temperature between the start date and end date (for just one night study, this would be a two day average)
+      pull(mean_temp)) %>% # Extract the mean value
+  ungroup() %>% # Remove row-wise grouping 
+  filter(!is.na(avg_max_temp)) %>% # remove NA community or participants where no temp data for community
+
+  # add in temperature delta calculations ----
+  mutate(temp_delta = avg_max_temp - avg_min_temp, # difference in average max/min temp over sleep study
+         
+         high_max = avg_max_temp > median(avg_max_temp, na.rm = TRUE), #max temp for participant  is above average from study
+         
+         high_max_q3 = avg_max_temp > quantile(avg_max_temp, probs = 0.75, na.rm = TRUE), # max temp for part is above 3rd quartile
+         
+         high_min = avg_min_temp > median(avg_min_temp, na.rm = TRUE), #min temp for participant  is above average from study
+         
+         high_min_q3 = avg_min_temp > quantile(avg_min_temp, probs = 0.75, na.rm = TRUE), # max temp for part is above 3rd quartile
+         
+         delta_c = scale(temp_delta, center = TRUE, scale = FALSE), # center the delta so regression compares to average delta
+         
+         max_c = scale(avg_max_temp, center = TRUE, scale = FALSE), # center max temp so regression compares to average max temp
+         
+         min_c = scale(avg_min_temp, center = TRUE, scale = FALSE)) %>% # center min temp so regression compares to average max temp
+  
+  # add in the covariates ----
+  left_join(graphs_covariates) %>%
+  mutate(dob = lubridate::mdy(dob),
+         Start.Date = lubridate::ymd(Start.Date)) %>%
+  
+  # calculate age based on data of birth and survey time
+  mutate(age_at_start = time_length(interval(dob, Start.Date), unit = "years"))
+
+# hist(actigraphy_with_temp$avg_max_temp)
+# hist(actigraphy_with_temp$avg_min_temp)
+# hist(actigraphy_with_temp$max_c)
+# hist(actigraphy_with_temp$min_c)
+# hist(actigraphy_with_temp$delta_c)
+
+
+# Stratify data based on median min temp
+min_temp_median_cutoff <- quantile(actigraphy_with_temp$avg_min_temp, 0.5, na.rm = TRUE)
+
+
+low_min_temp_median_cutoff <- actigraphy_with_temp %>%
+  filter(avg_min_temp <= min_temp_median_cutoff)
+
+high_min_temp_median_cutoff <- actigraphy_with_temp %>%
+  filter(avg_min_temp > min_temp_median_cutoff)
+
+# Add group label column
+low_min_temp_median_cutoff$group <- "Below Median"
+high_min_temp_median_cutoff$group <- "Above Median"
+
+#combine data with label
+combined_min_median_cutoff <- bind_rows(low_min_temp_median_cutoff, high_min_temp_median_cutoff)
+
+```
+
+Note on Centering: To improve interpretation of interaction terms, I centered the continuous variables used in interaction models: delta_c, max_c, and min_c. This means each represents deviations from the average value in the sample, allowing the main effect of one variable (e.g., min_c) to be interpreted as its effect when the other variable in the interaction (delta_c) is at its average.
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## CREATE FUNCTION THAT PLOTS REGRESSION, RESIDUAL PLOT, AND QQ PLOT ----
+perform_regression_diagnostics <- function(data, formula, plot_title = "Regression Plot") {
+  # Fit model
+  model <- lm(formula = formula, data = data)
+
+  # Extract tidy model stats
+  model_tidy <- broom::tidy(model)
+  slope <- round(model_tidy$estimate[2], 3)
+  p_val <- signif(model_tidy$p.value[2], 3)
+
+  # Extract outcome (lhs) and predictor (rhs)
+  outcome_expr <- formula[[2]]
+  predictor_expr <- formula[[3]]
+
+  # Evaluate outcome/predictor in context of data for plotting
+  outcome_vals <- eval(outcome_expr, data)
+  predictor_vals <- eval(predictor_expr, data)
+
+  # Create plotting dataframe
+  plot_df <- data.frame(
+    predictor = predictor_vals,
+    outcome = outcome_vals,
+    resids = resid(model)
+  )
+
+  # Regression plot
+  reg_plot <- ggplot(plot_df, aes(x = predictor, y = outcome)) +
+    geom_point() +
+    geom_smooth(method = "lm") +
+    theme_minimal() +
+    labs(
+      title = plot_title,
+      subtitle = paste0("Slope: ", slope, ", p = ", p_val),
+      x = deparse(predictor_expr),
+      y = deparse(outcome_expr)
+    )
+
+  # Residual plot
+  resid_plot <- ggplot(plot_df, aes(x = predictor, y = resids)) +
+  geom_point() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  theme_minimal() +
+  labs(title = "Residuals vs. Average Max Temp", x = "Average Max Temp", y = "Residual")
+
+
+  # QQ plot
+  qq_plot <- ggplot(plot_df, aes(sample = resids)) +
+    stat_qq() +
+    stat_qq_line(color = "blue") +
+    theme_minimal() +
+    labs(title = "QQ Plot of Residuals", x = "Theoretical Quantiles", y = "Sample Quantiles")
+
+
+  # Patchwork layout
+  combined_plot <- reg_plot / (resid_plot | qq_plot)
+  print(combined_plot)
+
+  # Return model invisibly
+  invisible(model)
+}
+```
+
+## Sleep Duration
+
+### Total Sleep Time
+
+Measures how long a person is asleep during the period they are in bed.
+
+```{r, include=FALSE, message=FALSE, warning=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Sleep.Time..mins. ~ temp_delta,
+  plot_title = "Total Sleep Time vs. Temperature Delta"
+)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+
+custom_colors <- c("Below Median" = "#1f77b4", "Above Median" = "#ff7f0e")
+
+ggplot(combined_min_median_cutoff, aes(x = delta_c, 
+                                       y = Sleep.Time..mins., 
+                                       color = group)) +
+  geom_point(alpha = 0.65, size = 2.2) +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", alpha = 0.3) +
+  scale_color_manual(values = custom_colors) +
+  labs(
+    title = "Cooling and Sleep Duration by Temperature Group",
+    x = "Centered Delta (Δ)",
+    y = "Sleep Time (mins)",
+    color = NULL
+  ) +
+  theme_classic(base_family = "Times", base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "top",
+    legend.text = element_text(size = 12)
+  )
+
+```
+
+Heteroskedasticity robust SEs
+
+#### Min Temp Dichotimized at Median \* Delta
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Time..mins. ~ delta_c * high_min + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp) # delta centered and max temp centered 
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+
+## Sleep Efficiency
+
+### Sleep Percent
+
+Measures total time in bed actually spent in sleep.
+
+```{r, include=FALSE, echo=FALSE, message=FALSE, warning=FALSE}
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Sleep.Percent ~ temp_delta,
+  plot_title = "Total Sleep Time vs. Temperature Delta"
+)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+
+custom_colors <- c("Below Median" = "#1f77b4", "Above Median" = "#ff7f0e")
+
+ggplot(combined_min_median_cutoff, aes(x = delta_c, 
+                                       y = Sleep.Percent, 
+                                       color = group)) +
+  geom_point(alpha = 0.65, size = 2.2) +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", alpha = 0.3) +
+  scale_color_manual(values = custom_colors) +
+  labs(
+    title = "Cooling and Sleep Percent by Temperature Group",
+    x = "Centered Delta (Δ)",
+    y = "Sleep Percent",
+    color = NULL
+  ) +
+  theme_classic(base_family = "Times", base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "top",
+    legend.text = element_text(size = 12)
+  )
+```
+
+#### Min Temp Dichotimized at Median \* Delta
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Percent ~ delta_c * high_min + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp) # delta centered and max temp centered 
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+
+### Sleep Ratio
+
+```{r, include=FALSE, warning=FALSE, message=FALSE}
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp %>% filter(Sleep.Ratio < 20),
+  formula =  Sleep.Ratio ~ temp_delta,
+  plot_title = "Total Sleep Time vs. Temperature Delta"
+)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+custom_colors <- c("Below Median" = "#1f77b4", "Above Median" = "#ff7f0e")
+
+ggplot(combined_min_median_cutoff %>% filter(Sleep.Ratio < 20), aes(x = delta_c, 
+                                       y = Sleep.Ratio, 
+                                       color = group)) +
+  geom_point(alpha = 0.65, size = 2.2) +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", alpha = 0.3) +
+  scale_color_manual(values = custom_colors) +
+  labs(
+    title = "Cooling and Sleep Ratio by Temperature Group",
+    x = "Centered Delta (Δ)",
+    y = "Sleep Ratio",
+    color = NULL
+  ) +
+  theme_classic(base_family = "Times", base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "top",
+    legend.text = element_text(size = 12)
+  )
+```
+
+#### Min Temp Dichotimized at Median \* Delta
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Ratio ~ delta_c * high_min + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp %>% filter(Sleep.Ratio < 20)) # delta centered and max temp centered 
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+
+
+
+
+## Sleep Fragmentation
+
+### Wake Time Mins
+
+Total amount of time a participant was awake during their night sleep.
+
+```{r, include=FALSE, message=FALSE, warning=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Wake.Time..mins. ~ temp_delta,
+  plot_title = "Wake Time Mins vs. Temperature Delta"
+)
+```
+
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+custom_colors <- c("Below Median" = "#1f77b4", "Above Median" = "#ff7f0e")
+
+ggplot(combined_min_median_cutoff, aes(x = delta_c, 
+                                       y = Wake.Time..mins., 
+                                       color = group)) +
+  geom_point(alpha = 0.65, size = 2.2) +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", alpha = 0.3) +
+  scale_color_manual(values = custom_colors) +
+  labs(
+    title = "Cooling and Wake Time Mins by Temperature Group",
+    x = "Centered Delta (Δ)",
+    y = "Wake Time Mins",
+    color = NULL
+  ) +
+  theme_classic(base_family = "Times", base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "top",
+    legend.text = element_text(size = 12)
+  )
+
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Wake.Time..mins. ~ delta_c * high_min + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+
+
+```
+
+
+
+## Sleep Onset
+
+Time it takes to fall asleep, from the moment a participant turns off the lights or goes to bed, until they enter any stage of sleep
+
+```{r, include=FALSE, message=FALSE, warning=FALSE}
+
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  sqrt(Sleep.Onset.Latency..mins.) ~ temp_delta,
+  plot_title = "Root Sleep Onset Latency Mins vs. Temperature Delta"
+)
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  sqrt(Sleep.Onset.Latency..mins.) ~ avg_min_temp,
+  plot_title = "Root Sleep Onset Latency Mins vs. Temperature Delta"
+)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+custom_colors <- c("Below Median" = "#1f77b4", "Above Median" = "#ff7f0e")
+
+ggplot(combined_min_median_cutoff, aes(x = delta_c, 
+                                       y = sqrt(Sleep.Onset.Latency..mins.), 
+                                       color = group)) +
+  geom_point(alpha = 0.65, size = 2.2) +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", alpha = 0.3) +
+  scale_color_manual(values = custom_colors) +
+  labs(
+    title = "Cooling and Root Sleep Onset Latency Mins by Temperature Group",
+    x = "Centered Delta (Δ)",
+    y = "Root Sleep Onset Latency Mins",
+    color = NULL
+  ) +
+  theme_classic(base_family = "Times", base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "top",
+    legend.text = element_text(size = 12)
+  )
+
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(sqrt(Sleep.Onset.Latency..mins.) ~ delta_c * high_min + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+
+
+## Sleep Maintenance
+
+### Wake Onset to Offset (is this WASO)
+
+Time spent awake after sleep onset. So time spent awake during the night until final awakening.
+
+```{r, include=FALSE, message=FALSE, warning=FALSE}
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Wake.Onset.to.Offset..mins. ~ temp_delta,
+  plot_title = "Root Sleep Onset Latency Mins vs. Temperature Delta"
+)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+custom_colors <- c("Below Median" = "#1f77b4", "Above Median" = "#ff7f0e")
+
+ggplot(combined_min_median_cutoff, aes(x = delta_c, 
+                                       y = Wake.Onset.to.Offset..mins., 
+                                       color = group)) +
+  geom_point(alpha = 0.65, size = 2.2) +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", alpha = 0.3) +
+  scale_color_manual(values = custom_colors) +
+  labs(
+    title = "Cooling and Wake Onset to Offset by Temperature Group",
+    x = "Centered Delta (Δ)",
+    y = "Wake Onset to Offset",
+    color = NULL
+  ) +
+  theme_classic(base_family = "Times", base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "top",
+    legend.text = element_text(size = 12)
+  )
+
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Wake.Onset.to.Offset..mins. ~ delta_c * high_min + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+
+
+### Time Onset to Offset
+
+Time between falling asleep and final awakening (both sleep and wake time between these moments).
+
+```{r, include=FALSE, message=FALSE, warning=FALSE}
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Time.Onset.to.Offset..mins. ~ temp_delta,
+  plot_title = "Root Sleep Onset Latency Mins vs. Temperature Delta"
+)
+```
+
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+custom_colors <- c("Below Median" = "#1f77b4", "Above Median" = "#ff7f0e")
+
+ggplot(combined_min_median_cutoff, aes(x = delta_c, 
+                                       y = Time.Onset.to.Offset..mins., 
+                                       color = group)) +
+  geom_point(alpha = 0.65, size = 2.2) +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", alpha = 0.3) +
+  scale_color_manual(values = custom_colors) +
+  labs(
+    title = "Cooling and Time Onset to Offset by Temperature Group",
+    x = "Centered Delta (Δ)",
+    y = "Time Onset to Offset",
+    color = NULL
+  ) +
+  theme_classic(base_family = "Times", base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "top",
+    legend.text = element_text(size = 12)
+  )
+
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Time.Onset.to.Offset..mins. ~ delta_c * high_min + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+
+### Sleep Percent Onset to Offset
+
+```{r, include=FALSE, message=FALSE, warning=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp %>% filter(Sleep.Percent.Onset.to.Offset > 40),
+  formula =  Sleep.Percent.Onset.to.Offset ~ temp_delta,
+  plot_title = "Root Sleep Onset Latency Mins vs. Temperature Delta"
+)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+custom_colors <- c("Below Median" = "#1f77b4", "Above Median" = "#ff7f0e")
+
+ggplot(combined_min_median_cutoff %>% filter(Sleep.Percent.Onset.to.Offset > 40),
+       aes(x = delta_c, 
+           y = Sleep.Percent.Onset.to.Offset, 
+           color = group)) +
+  geom_point(alpha = 0.65, size = 2.2) +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", alpha = 0.3) +
+  scale_color_manual(values = custom_colors) +
+  labs(
+    title = "Cooling and Sleep Percent Onset to Offset by Temperature Group",
+    x = "Centered Delta (Δ)",
+    y = "Sleep Percent Onset to Offset",
+    color = NULL
+  ) +
+  theme_classic(base_family = "Times", base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "top",
+    legend.text = element_text(size = 12)
+  )
+
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Percent.Onset.to.Offset ~ delta_c * high_min + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp %>% filter(Sleep.Percent.Onset.to.Offset > 40))
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+
+
+## Appendix: Non Significant Results
+
+### Number of Awakenings
+
+Number of times a participant awoke during their night of sleep.
+
+```{r, include = FALSE, warning=FALSE, message=FALSE}
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Number.of.Awakenings ~ temp_delta,
+  plot_title = "Total Sleep Time vs. Temperature Delta"
+)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+custom_colors <- c("Below Median" = "#1f77b4", "Above Median" = "#ff7f0e")
+
+ggplot(combined_min_median_cutoff, aes(x = delta_c, 
+                                       y = Number.of.Awakenings, 
+                                       color = group)) +
+  geom_point(alpha = 0.65, size = 2.2) +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", alpha = 0.3) +
+  scale_color_manual(values = custom_colors) +
+  labs(
+    title = "Cooling and Number of Awakenings by Temperature Group",
+    x = "Centered Delta (Δ)",
+    y = "Number of Awakenings",
+    color = NULL
+  ) +
+  theme_classic(base_family = "Times", base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "top",
+    legend.text = element_text(size = 12)
+  )
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Number.of.Awakenings ~ delta_c * high_min + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp) # delta centered and max temp centered 
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+
+### Mean Awakening Mins
+
+Average length of time participant was awake during an awakening.
+
+```{r, include=FALSE, message=FALSE, warning=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Mean.Awakening..mins. ~ temp_delta,
+  plot_title = "Mean Awakening Mins vs. Temperature Delta"
+)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+custom_colors <- c("Below Median" = "#1f77b4", "Above Median" = "#ff7f0e")
+
+ggplot(combined_min_median_cutoff, aes(x = delta_c, 
+                                       y = Mean.Awakening..mins., 
+                                       color = group)) +
+  geom_point(alpha = 0.65, size = 2.2) +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", alpha = 0.3) +
+  scale_color_manual(values = custom_colors) +
+  labs(
+    title = "Cooling and Number of Awakenings by Temperature Group",
+    x = "Centered Delta (Δ)",
+    y = "Number of Awakenings",
+    color = NULL
+  ) +
+  theme_classic(base_family = "Times", base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "top",
+    legend.text = element_text(size = 12)
+  )
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Mean.Awakening..mins. ~ delta_c * high_min + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```

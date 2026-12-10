@@ -1,0 +1,388 @@
+---
+title: "Total Sleep Time Modeling Options"
+output: 
+  html_document:
+    toc: true
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r,  warning=FALSE, message=FALSE}
+## Load in the packages 
+library(here)
+library(tidyverse)
+library(stargazer)
+library(forcats) # For reordering factor levels
+library(lubridate)
+library(broom)
+library(gt)
+library(flexplot)
+library(rlang)
+library(patchwork)
+library(mgcv) # for GAMs
+library(gratia)
+library(lmtest)
+library(sandwich)
+```
+
+# Introduction
+
+To determine modeling options, we focus on Total Sleep Time (TST), a variable shown to be significantly associated with temperature and easy to interpret.
+
+```{r, warning=FALSE, message=FALSE,include = FALSE}
+## Data Preparation ---- 
+
+# ACTIGRAPHY DATA ----
+source(here("data_cleaning", "clean_actigraphy_data.R")) #combines actigraphy data to one dataset with column indicating what study participant was in
+# actigraphy_simple_full is dataset of interest
+
+# show first rows of data of actigraphy_simple_full
+
+head(actigraphy_simple_full)
+
+
+# WEATHER DATA ----
+
+# load in weather data for period of interest
+era5 <- read_csv(here("data", "GRAPHS-ERA5-CHIRPS", "GRAPHS-ERA5-Heatstress-Tw-1991missing.csv")) %>%
+  filter(date > as.Date("2013-01-01")) %>%
+  mutate(community = case_when(community == "AKORA/AT" ~ "AKORA",
+                               TRUE ~ community))
+
+WBGT_daily_max <- era5 %>%
+  dplyr::select(community, date, max_wbgt) %>%  # select relevant columns
+  filter(date > as.Date("2018-01-01"),
+         date < as.Date("2022-12-31"))
+
+WBGT_daily_min <- era5 %>%
+  dplyr::select(community, date, min_wbgt) %>%  # select relevant columns
+  filter(date > as.Date("2018-01-01"),
+         date < as.Date("2022-12-31"))# select relevant columns
+
+
+# COVARIATES ----
+
+graphs_covariates <- read_csv("/Users/lewiswhite/CHAP_columbia/Wellcome_Trust_MH/data/alldata_clean_for_bw_19May08.csv") %>%
+  select(mstudyid, 
+         pregchn, # total number of lifetime pregancies 
+         dob,
+         medlev,  # educational level of mother
+         married,
+         ses,
+         asset_index,
+         is_poor,
+         bmi)
+
+# # acquire length of gestational period
+
+# stress_NLE <- read_dta(here("data", "Stress_NLE.dta"))
+
+# NLE_covariates <- stress_NLE %>%
+#   # select key covariates 
+#   select(mstudyid, 
+#          GESTAGE_DAYS, #gestational age in days
+#          GESTAGE, #gestational age in weeks
+#          married, 
+#          wealthindex, # need to confirm if 1 is most or least wealthy 
+#          age, 
+#          medlev, # educational level of mother
+#          fan, # owns fan
+#          BMI, 
+#          pregchn # total number of lifetime pregancies 
+#          ) %>%
+#   rename(gestage_days = GESTAGE_DAYS)
+
+```
+
+```{r, warning=FALSE, message=FALSE}
+actigraphy_with_temp <- actigraphy_simple_full %>%
+  rowwise() %>%  # Process each row individually
+  
+  # Calculate average temperatures (daily min and max) over study period
+  mutate(
+    avg_max_temp = WBGT_daily_max %>%
+      filter(
+        community == community,  # Match the community
+        date >= Start.Date & date <= End.Date  # Filter by date range
+      ) %>%
+      summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%  # Calculate mean temperature between the start date and end date (for just one night study, this would be a two day average)
+      pull(mean_temp)  # Extract the mean value
+  ) %>% 
+  mutate(
+    avg_min_temp = WBGT_daily_min %>%
+      filter(
+        community == community,  # Match the community
+        date >= Start.Date & date <= End.Date  # Filter by date range
+      ) %>%
+      summarise(mean_temp = mean(min_wbgt, na.rm = TRUE)) %>%  # Calculate mean temperature between the start date and end date (for just one night study, this would be a two day average)
+      pull(mean_temp)) %>% # Extract the mean value
+  ungroup() %>% # Remove row-wise grouping 
+  filter(!is.na(avg_max_temp)) %>% # remove NA community or participants where no temp data for community
+
+  # add in temperature delta calculations ----
+  mutate(temp_delta = avg_max_temp - avg_min_temp, # difference in average max/min temp over sleep study
+         
+         high_max = avg_max_temp > median(avg_max_temp, na.rm = TRUE), #max temp for participant  is above average from study
+         
+         high_max_q3 = avg_max_temp > quantile(avg_max_temp, probs = 0.75, na.rm = TRUE), # max temp for part is above 3rd quartile
+         
+         high_min = avg_min_temp > median(avg_min_temp, na.rm = TRUE), #min temp for participant  is above average from study
+         
+         high_min_q3 = avg_min_temp > quantile(avg_min_temp, probs = 0.75, na.rm = TRUE), # max temp for part is above 3rd quartile
+         
+         delta_c = scale(temp_delta, center = TRUE, scale = FALSE), # center the delta so regression compares to average delta
+         
+         max_c = scale(avg_max_temp, center = TRUE, scale = FALSE), # center max temp so regression compares to average max temp
+         
+         min_c = scale(avg_min_temp, center = TRUE, scale = FALSE)) %>% # center min temp so regression compares to average max temp
+  
+  # add in the covariates ----
+  left_join(graphs_covariates) %>%
+  mutate(dob = lubridate::mdy(dob),
+         Start.Date = lubridate::ymd(Start.Date)) %>%
+  
+  # calculate age based on data of birth and survey time
+  mutate(age_at_start = time_length(interval(dob, Start.Date), unit = "years"))
+
+# hist(actigraphy_with_temp$avg_max_temp)
+# hist(actigraphy_with_temp$avg_min_temp)
+# hist(actigraphy_with_temp$max_c)
+# hist(actigraphy_with_temp$min_c)
+# hist(actigraphy_with_temp$delta_c)
+```
+
+Note on Centering: To improve interpretation of interaction terms, I centered the continuous variables used in interaction models: delta_c, max_c, and min_c. This means each represents deviations from the average value in the sample, allowing the main effect of one variable (e.g., min_c) to be interpreted as its effect when the other variable in the interaction (delta_c) is at its average.
+
+```{r, warning=FALSE, message=FALSE}
+## CREATE FUNCTION THAT PLOTS REGRESSION, RESIDUAL PLOT, AND QQ PLOT ----
+perform_regression_diagnostics <- function(data, formula, plot_title = "Regression Plot") {
+  # Fit model
+  model <- lm(formula = formula, data = data)
+
+  # Extract tidy model stats
+  model_tidy <- broom::tidy(model)
+  slope <- round(model_tidy$estimate[2], 3)
+  p_val <- signif(model_tidy$p.value[2], 3)
+
+  # Extract outcome (lhs) and predictor (rhs)
+  outcome_expr <- formula[[2]]
+  predictor_expr <- formula[[3]]
+
+  # Evaluate outcome/predictor in context of data for plotting
+  outcome_vals <- eval(outcome_expr, data)
+  predictor_vals <- eval(predictor_expr, data)
+
+  # Create plotting dataframe
+  plot_df <- data.frame(
+    predictor = predictor_vals,
+    outcome = outcome_vals,
+    resids = resid(model)
+  )
+
+  # Regression plot
+  reg_plot <- ggplot(plot_df, aes(x = predictor, y = outcome)) +
+    geom_point() +
+    geom_smooth(method = "lm") +
+    theme_minimal() +
+    labs(
+      title = plot_title,
+      subtitle = paste0("Slope: ", slope, ", p = ", p_val),
+      x = deparse(predictor_expr),
+      y = deparse(outcome_expr)
+    )
+
+  # Residual plot
+  resid_plot <- ggplot(plot_df, aes(x = predictor, y = resids)) +
+  geom_point() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  theme_minimal() +
+  labs(title = "Residuals vs. Average Max Temp", x = "Average Max Temp", y = "Residual")
+
+
+  # QQ plot
+  qq_plot <- ggplot(plot_df, aes(sample = resids)) +
+    stat_qq() +
+    stat_qq_line(color = "blue") +
+    theme_minimal() +
+    labs(title = "QQ Plot of Residuals", x = "Theoretical Quantiles", y = "Sample Quantiles")
+
+
+  # Patchwork layout
+  combined_plot <- reg_plot / (resid_plot | qq_plot)
+  print(combined_plot)
+
+  # Return model invisibly
+  invisible(model)
+}
+```
+
+## Total Sleep Time
+
+Measures how long a person is asleep during the period they are in bed.
+
+```{r,  message=FALSE, warning=FALSE}
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Sleep.Time..mins. ~ avg_max_temp,
+  plot_title = "Total Sleep Time vs. Average Max Temp"
+)
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Sleep.Time..mins. ~ avg_min_temp,
+  plot_title = "Total Sleep Time vs. Temperature Delta"
+)
+
+perform_regression_diagnostics(
+  data = actigraphy_with_temp,
+  formula =  Sleep.Time..mins. ~ temp_delta,
+  plot_title = "Total Sleep Time vs. Temperature Delta"
+)
+```
+
+Heteroskedasticity robust SEs
+
+### Option 1: Max Temp \* Delta
+
+Tests whether sleep loss on hotter days is mitigated when there is more overnight cooling. Maximum WBGT represents daytime heat stress; delta captures how much the body may cool off overnight. Both delta and temperature are centered in this model to aid interpretation of main effects and interactions
+
+```{r,  message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Time..mins. ~ delta_c * max_c + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+Interpretation: Both higher max temps and greater delta are significantly associated with sleep, and the interaction (p = 0.09) suggests possible buffering of daytime heat effects when there is strong cooling, although this result is only weakly significant.
+
+### Option 2: Max Temp Dichotimized at Median \* Delta
+
+This model simplifies interpretation by testing whether the effect of overnight cooling (delta_c) differs depending on whether the participant experienced hotter-than-average days (high_max == TRUE) or not. This approach helps explore whether cooling is only helpful when daytime temperatures are elevated. The median average daily max WBGT in the data is (27.89°C).
+
+```{r,  message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Time..mins. ~ delta_c * high_max + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp) # delta centered and max temp centered 
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+Key Results:
+
+-   Among participants with below-median max temperatures, delta has no effect on sleep duration (slope ≈ 0, p = 0.98).
+
+-   However, among those exposed to above-median max temps, greater overnight cooling is significantly associated with longer sleep: for each additional °C of cooling, sleep increases by \~38.5 minutes (interaction p = 0.007).
+
+-   At the same time, being in the hotter group (above-median max temp) is associated with 44 fewer minutes of sleep overall.
+
+Interpretation: Greater overnight cooling improves sleep only in the context of hot days. This suggests that delta on its own is not beneficial, but acts as a buffer against sleep loss when people are exposed to higher daytime heat.
+
+### Option 3: Max Temp Dichotimized at Third Quartile \* Delta
+
+This model tests whether the effect of overnight cooling (delta_c) is especially pronounced among participants exposed to the warmest temperatures in the sample — those whose average max WBGT falls in the top 25% (high_max_q3 == TRUE). While the cutoff for this group (28.45°C) is less than 1°C higher than the median (27.89°C), this framing allows us to explore whether even modest differences at the upper end of the temperature distribution shape the relationship between cooling and sleep.
+
+```{r,  message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Time..mins. ~ delta_c * high_max_q3 + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp) # delta centered and dichotomized high temp at third quartile of max temp
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+Key Results:
+
+-   Among participants not in the top quartile of max temperatures, delta has no meaningful effect on sleep (slope ≈ −2.9, p = 0.53). Note that the p value here is lower than when splitting at the median in option 2.
+
+-   Among those in the upper quartile of WBGT exposure, each additional °C of overnight cooling is associated with \~66 more minutes of sleep (interaction p \< 0.001).
+
+-   Being in this warmer group is associated with 43 fewer minutes of sleep on average (when delta is average).
+
+Interpretation: This model highlights that even modest increases in daytime WBGT can significantly modify the relationship between cooling and sleep. The sleep benefits of overnight cooling are largest among participants experiencing the warmest (though not extreme) conditions in the sample. This suggests that small shifts at the high end of the local temperature range may represent meaningful thresholds for sleep disruption and recovery.
+
+### Option 4: Min Temp \* Delta
+
+This model tests whether the relationship between overnight cooling (delta_c) and total sleep time depends on how hot it is at night, as measured by the average minimum WBGT (min_c). Unlike the above models that focus on max WBGT (daytime temps), this specification centers the analysis on minimum WBGT (nighttime temps), which intuitively feel tied to sleep comfort. Both delta and temperature are centered in this model to aid interpretation of main effects and interactions
+
+```{r,  message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Time..mins. ~ delta_c * min_c + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp)
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+Key Results:
+
+-   A 1°C increase in minimum WBGT is associated with 23.2 fewer minutes of sleep, even when cooling is held constant (p \< 0.001).
+
+-   The main effect of delta is not significant (slope = 2.55, p = 0.65), indicating that cooling alone does not affect sleep when nighttime temps are average.
+
+-   The interaction is significant (p = 0.006): the negative effect of hot nights on sleep is buffered by greater cooling. For each additional °C of cooling, the effect of high nighttime heat on sleep is reduced by \~13.6 minutes.
+
+Interpretation: Nighttime heat is strongly associated with shorter sleep duration. However, this relationship is moderated by the amount of cooling from day to night: greater cooling offsets the negative impact of hot nights. This suggests that sleep loss associated with warm nighttime conditions may be partially mitigated when there is sufficient temperature drop from daytime levels.
+
+### Option 5: Min Temp Dichotimized at Median \* Delta
+
+This model examines whether the effect of overnight cooling (delta_c) on sleep duration depends on whether participants experienced hotter-than-average nights. The binary indicator high_min identifies individuals whose average nighttime WBGT (min temp) was above the sample median (27.28°C). This model helps assess whether cooling offers different benefits depending on the baseline level of nighttime heat.
+
+```{r,  message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Time..mins. ~ delta_c * high_min + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp) # delta centered and max temp centered 
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+Key Results:
+
+-   Among participants with below-median nighttime temps, delta has no significant effect on sleep (slope = −3.14, p = 0.50).
+
+-   Among those with above-median min temps, each °C of additional cooling is associated with \~39 more minutes of sleep (interaction p = 0.011).
+
+-   Being in the high nighttime heat group is associated with \~31 fewer minutes of sleep, even when delta is average.
+
+Interpretation: Cooling improves sleep only when nights are already warm. When minimum WBGT is below the sample median, overnight temperature variation does not affect sleep. But among those experiencing hotter than average nights, greater cooling is associated with substantially longer sleep. This model supports the idea that cooling acts as a protective factor, but only when nighttime temperatures are elevated.
+
+### Option 6: Min Temp Dichotimized at Third Quartile \* Delta
+
+This model tests whether the effect of overnight cooling (delta_c) on sleep is particularly strong among participants exposed to the warmest nighttime conditions in the sample. The binary variable high_min_q3 identifies individuals whose average minimum WBGT falls in the top 25% of the distribution. This model sharpens the focus on participants who may be most at risk of heat-related sleep disruption.
+
+```{r,  message=FALSE, warning=FALSE}
+## ADJUSTED REGRESSION
+interaction_model <- lm(Sleep.Time..mins. ~ delta_c * high_min_q3 + age_at_start + bmi + ses,
+                        data = actigraphy_with_temp) # delta centered and dichotomized high temp at third quartile of max temp
+
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC1"))
+```
+
+Key Results:
+
+-   Among participants not in the top quartile of nighttime WBGT, delta has no significant effect on sleep (slope = −4.31, p = 0.34).
+
+-   For those in the top quartile of nighttime temps, each °C of additional cooling is associated with \~86.5 more minutes of sleep (interaction p \< 0.001).
+
+-   When delta is average, being in this warmest group is associated with \~23 fewer minutes of sleep on average, though the relationship is just weakly significant (p = 0.07).
+
+Interpretation: Hot nights by themselves may not always lead to major sleep loss, unless they’re combined with poor overnight cooling. But when hot nights are followed by strong cooling, sleep duration improves dramatically.
+
+## Main Takeaways from All the Models
+
+1.  **Hotter conditions (especially at night) are associated with less sleep.**
+
+2.  **Overnight cooling (delta) only improves sleep in hotter conditions**
+
+3.  **Even small increases in heat might push people past a point where sleep is more affected.** The third quartile models show the biggest effects, even though the third quartile temperatures for min (20.0) and max (28.5) are only a little higher than the median (19.19 and 27.89 respectively).
+
+## Question:
+
+Each of the models is interesting. What do we want to focus on moving forward?
+
+To me, the ones that look at the interaction between minimum temperature and delta make the most sense. Minimum temp seems like the most relevant exposure, since it's what people were probably feeling while they were actually sleeping. And looking at delta still lets us test the idea that cooling might help.
+
+The difference between splitting minimum temp at the median vs the third quartile is also really interesting. In the Q3 model, just having a hot night doesn’t seem to reduce sleep on its own (the main effect isn’t super strong), but cooling during a hot night has a really big and significant effect. That feels important.
+
+Do we want to pick an approach and keep it consistent across all of the variables?

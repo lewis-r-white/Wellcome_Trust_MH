@@ -1,0 +1,659 @@
+---
+title: "Clarity"
+output: html_document
+date: "2025-04-21"
+---
+
+
+# Load Packages
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+
+library(tidyverse)
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(haven)
+library(knitr)
+library(tinytex)  
+library(table1)
+library(gtsummary)
+library(haven)  
+library(labelled)
+library(sjlabelled)  
+library(sjPlot)  
+library(stringr)
+library(here)
+library(table1)
+library(writexl)
+library(broom)
+library(e1071)
+library(nnet)
+library(gt)
+library(modelsummary)
+library(stargazer) 
+```
+
+
+# Load Data
+
+### 1- Exposure variables
+
+Notes about the temperature data; WBT_daily_max has a 9-km radius whereas era5 has a 25-km radius. The coarser data is preferred here because it contains entire meteorological conditions -- over 100 variables, including sea surface temperatures (SST).
+
+For predictive forecasting which are used in early warning systems, the entire meteorological conditions are needed and the 9-km ERA5 land does not include some basics such as the SST.
+
+Exposures are assigned at the given participants community centroid.
+
+
+```{r temperature}
+
+# 1 - ERA 5 Data set 
+
+
+
+era5 <- read_csv(here("data/GRAPHS-ERA5-CHIRPS/GRAPHS-ERA5-Heatstress-Tw-1991missing.csv")) %>%
+  mutate(date = as.Date(date)) %>%
+  filter(between(date,
+                 as.Date("2013-01-01"),
+                 as.Date("2016-01-01"))) %>%
+  mutate(community = if_else(community == "AKORA/AT", 
+                             "AKORA", 
+                             community))
+
+
+
+
+# 2 - GRAPHS cohort temperature data - WBGT
+
+wbgt_graphs_preg <- read_csv(here("data/WBGT_GRAPHS_pregnancy_wide.csv"))
+
+wbgt_graphs_preg_and_preconception <-read_csv(here("data/WBGT_GRAPHS_pregnancy_and60dayspreconception_wide.csv"))
+
+
+# 3 - GRAPHS specific temperature data - HI 
+
+heat_index_graphs_pregnancy <- read_csv(here("data/HeatIndex_GRAPHS_pregnancy_wide.csv"))
+
+heat_index_graphs_pregnancy_preconception <- read_csv(here("data/HeatIndex_GRAPHS_pregnancy_and60dayspreconception_wide.csv"))
+
+
+
+
+# Function to process temperature data for a selected metric from ERA-5 set
+process_temperature_data <- function(era5_data, metric) {
+  era5_data %>%
+    dplyr::select(community, date, !!sym(metric)) %>%
+    rename(temp_metric = !!sym(metric)) %>%
+    distinct()
+}
+
+# Process max_wbgt temp 
+temp_data_clean <- process_temperature_data(era5_data = era5, metric = "max_wbgt")
+
+
+```
+
+
+
+### 2- Outcome variables
+
+
+```{r stress}
+
+# Subset of GRAPHS cohort who received the negative life events questionnaire
+stress_nle <- read_dta(here("data/Stress_NLE.dta"))
+
+# CRISYS-R questionnaire responses
+crisis_data <- read_excel(here("data", "CAL_stress.xlsx"), sheet = "Crisis")
+
+# PSS-4 responses
+pss_data <- read_excel(here("data", "CAL_stress.xlsx"), sheet = "Pss")
+
+# Load in entire GRAPHS cohort data
+delivery_date <- read_csv(here("data", "GRAPHS_datdeliv_vname.csv"))
+
+
+```
+
+
+# Covariates of Interest
+
+```{r covariates}
+
+# Select covariates of interest
+
+covariates_oi <- stress_nle %>%
+  dplyr::select(mstudyid,
+    age, medlev, married, ethnic, vname, cluster, sex=bsex1, 
+    wealthindex, usedd2, 
+    gestage_days = GESTAGE_DAYS, gestage_weeks = GESTAGE_WEEKS) %>%
+  filter(age != 88) %>% #88 - coded for N/A values
+  drop_na()
+  
+
+
+# Rename variables for descriptive table using GRAPHS codebook
+covariates_oi <- covariates_oi %>%
+  mutate(
+    married = factor(married, levels = c(1, 2, 6), 
+                     labels = c("Married", 
+                                "Co-habiting", 
+                                "Single")),
+    medlev = factor(medlev, levels = c(1, 2, 3, 4),
+                       labels = c("None", "Primary School", 
+                                  "Middle/JHS", "Technical/Commercial/SHS")),
+    ethnic = factor(ethnic, levels = c(11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21), 
+                    labels = c("Akan", "Bimoba, Chokosi", "Dagarti/Grushi/Frafra/Kusasi", 
+                               "Fulani/Zabrama", "Ga-Adangme/Ewe", "Sisala/Wala", 
+                               "Gonja/Dagomba/Mamprusi", "Konkomba/Basare", "Mo", 
+                               "Banda/Pantra", "Other")), 
+    wealthindex = factor(wealthindex, levels = c(1,2,3,4,5),
+                         labels = c("Least Poor", "Less Poor", 
+                                    "Poor", "More Poor", "Most Poor")),
+    sex = factor(sex, levels = c(1, 2),
+                 labels = c("Male", "Female")),
+    cluster = factor(cluster, levels = c(1, 2, 3),
+                     labels = c("Three stone fire stove (control)", 
+                                "BioLite Stove", 
+                                "Liquified petroleum gas stove"))) 
+  
+
+```
+
+
+# Outcome (PSS4)
+#### recode survey date 
+
+Survey date -- date the questionnaires were administered.
+
+```{r survey date}
+
+# Recode survey date and survey time in pss_data frame
+
+pss_surv_date <- pss_data %>%
+  mutate(survey_date = as.Date(quessetd), 
+         survey_time = sprintf("%04d", quessetdt), 
+         survey_time = sub("(\\d{2})(\\d{2})", "\\1:\\2", survey_time), 
+         survey_datetime = as.POSIXct(paste(survey_date, survey_time), 
+                                      format = "%Y-%m-%d %H:%M")) %>%
+         dplyr::select(-c(quessetd, quessetdt))   
+
+```
+
+
+
+#### re-coding, summing and distribution 
+
+Responses are recorded with a five point scale, rated from 0 (never) to 4 (very often). *The total score, ranges from 0 to 16, is calculated by summing the adjusted scores for each item*, with higher scores indicating higher levels of perceived stress. *Positively worded items are reverse scored before summing*. (questions 2 & 3 are positively worded)
+
+```{r pss4}
+
+################################ RECODE #######################################
+# positively worded items are reverse scored
+
+pss_recode <- pss_surv_date %>%
+  mutate (recode_pss_a = psa, 
+          recode_pss_b = case_when( psb == 0 ~ 4, 
+                                    psb == 1 ~ 3, 
+                                    psb == 2 ~ 2, 
+                                    psb == 3 ~ 1, 
+                                    psb == 4 ~ 0), 
+          recode_pss_c = case_when( psc == 0 ~ 4, 
+                                    psc == 1 ~ 3, 
+                                    psc == 2 ~ 2, 
+                                    psc == 3 ~ 1, 
+                                    psc == 4 ~ 0), 
+          recode_pss_d = psd) 
+
+
+
+#################################### SUM ######################################
+# calculate total PSS4 Score 
+
+pss_score_sum <- pss_recode %>%
+  mutate(
+    pss4_total = ifelse(
+      rowSums(is.na(dplyr::select
+                    (., recode_pss_a, recode_pss_b, 
+                      recode_pss_c, recode_pss_d))) > 1, NA,  
+      rowSums(dplyr::select
+              (., recode_pss_a, recode_pss_b, 
+                recode_pss_c, recode_pss_d), na.rm = TRUE)))  
+
+
+
+################## Merge with Covariates of Interest ###########################
+
+pss_final <- covariates_oi %>%
+  left_join(pss_score_sum, by= c("mstudyid")) %>%
+  drop_na()
+
+
+# 351 observations
+
+
+
+################################### DISTRIBUTION ###############################
+
+ggplot(data = pss_final) + 
+  geom_histogram(aes(x= pss4_total), bins = 17, color = "black", fill = "lightblue") +
+  theme_bw() + 
+  labs(x = "Perceived Stress Score (0-16)", 
+       y = "Responses", 
+       title = "Distribution of PSS-4 Scores")
+
+
+
+
+################ PSS-4 Stats ######################
+
+pss4_stats <- pss_final %>%
+  summarise(n = n(),
+    mean = mean(pss4_total, na.rm = TRUE),
+    sd = sd(pss4_total, na.rm = TRUE),
+    .groups = "drop") %>%
+  mutate(stats_label = paste0("N = ", n, "\nMean = ", 
+                              round(mean, 2), "\nSD = ", round(sd, 2)))
+
+
+# Print for results section -- write up
+kable(pss4_stats)
+
+
+```
+
+Discussion with Pam -- distribution looks fairly normal, ok to treat as a continuous variable in the regression model. 
+
+
+
+# Trimester Calculation 
+Using the ultrasound derived estimated date of conception, 
+
+
+
+```{r usedd -trimester calculation}
+
+library(forcats)
+library(dplyr)
+
+
+pss_final <- pss_final %>%
+  mutate(diffdays = difftime(usedd2, survey_date, units = "days")) %>%
+  mutate(
+    term_at_survey = case_when(
+      diffdays > 42 ~ "far_postnatal",
+      diffdays >= 0 & diffdays <= 42 ~ "post_partum",
+      diffdays < 0 & diffdays >= -84 ~ "third_trimester",
+      diffdays < -84 & diffdays >= -189 ~ "second_trimester",
+      diffdays < -189 & diffdays >= -280 ~ "first_trimester",
+      diffdays < -280 ~ "pre_conception"
+    )) %>%
+  mutate(survey_pre_post_birth = 
+           ifelse(diffdays > 0, "post_delivery","pre_delivery")) %>%
+  mutate(survey_pre_post_birth = 
+           fct_relevel(survey_pre_post_birth, "pre_delivery", "post_delivery"))
+ 
+
+  
+# Create a focused dataset: pre-delivery & not in second trimester
+pss_focus <- pss_final %>%
+  filter(survey_pre_post_birth == "pre_delivery") %>%
+  filter(term_at_survey != "second_trimester")
+
+
+
+# view newly created categories 
+# pss_final %>%
+#   dplyr::select(survey_date, usedd2, diffdays, term_at_survey, survey_pre_post_birth) %>%
+#   view()
+# looks good
+
+```
+
+
+
+# Outcome (Sum NDS)
+
+#### b. Crisis Data - Negative life events – Sum Negative Domain Scores (NDS) 
+### re-coding, summing and distribution
+
+
+The CRISYS-R is a 63-item instrument that examines the occurrence of life stressors in the last 6 months, designed for use in low-income populations. Items are divided into eleven domains: financial, legal, career, relationships, safety in the home, safety in the community, medical issues pertaining to self and others, home issues, authority, and prejudice.
+
+Pregnant women were asked to rate each endorsed item along 2 dimensions: valence (positive, negative, neutral), and chronicity (resolved, ongoing) allowing for a comprehensive picture of negative life events.
+
+```{r sum nds}
+
+
+################## Recoding #################
+# crisis data so b question is NA when a indicates event did not occur / NA response 
+
+### LET 3 continue to represent NA in the data 
+crisis_recode <- crisis_data %>%
+  mutate(
+    across(matches("^a\\d+$"), ~ ifelse(. == 9, 3, .)),
+    across(matches("^b\\d+$"), ~ {
+      col_num <- gsub("^b", "", cur_column())
+      a_col <- paste0("a", col_num)
+      ifelse(get(a_col) %in% c(0, 3), 3, .)
+    })
+  )
+
+
+# Developing NLE score ----
+
+library(dbplyr)
+
+crisis_recode <- crisis_recode %>%
+    mutate(
+    fin_events = rowSums(dplyr::select(., a2, a3, a5, a6, a7, a8, a9, a10, a11, a12, a14) == 1, na.rm = TRUE),
+    crifinneg = rowSums(dplyr::select(., b2, b3, b5, b6, b7, b8, b9, b10, b11, b12, b14) == 1, na.rm = TRUE),
+    fin_nds = ifelse(crifinneg > 0, 1, 0),
+    
+    leg_events = rowSums(dplyr::select(., a15, a16, a17, a18, a19) == 1, na.rm = TRUE),
+    crilegalneg = rowSums(dplyr::select(., b15, b16, b17, b18, b19) == 1, na.rm = TRUE),
+    leg_nds = ifelse(crilegalneg > 0, 1, 0),
+    
+    car_events = rowSums(dplyr::select(., a27, a73, a75) == 1, na.rm = TRUE),
+    cricareerneg = rowSums(dplyr::select(., b27, b73, b75) == 1, na.rm = TRUE),
+    car_nds = ifelse(cricareerneg > 0, 1, 0),
+    
+    rel_events = rowSums(dplyr::select(., a20, a21, a22, a24, a29, a30, a31, a32, a33, a34, a35, a36, a37) == 1, na.rm = TRUE),
+    crirelneg = rowSums(dplyr::select(., b20, b21, b22, b24, b29, b30, b31, b32, b33, b34, b35, b36, b37) == 1, na.rm = TRUE),
+    rel_nds = ifelse(crirelneg > 0, 1, 0),
+    
+    homesf_events = rowSums(dplyr::select(., a39, a40, a41) == 1, na.rm = TRUE),
+    crihomesafeneg = rowSums(dplyr::select(., b39, b40, b41) == 1, na.rm = TRUE),
+    homesf_nds = ifelse(crihomesafeneg > 0, 1, 0),
+    
+    neighsf_events = rowSums(dplyr::select(., a42, a43, a44, a45, a46, a47, a48, a38) == 1, na.rm = TRUE),
+    crineighsafeneg = rowSums(dplyr::select(., b42, b43, b44, b45, b46, b47, b48, b38) == 1, na.rm = TRUE),
+    neighsf_nds = ifelse(crineighsafeneg > 0, 1, 0),
+    
+    medself_events = rowSums(dplyr::select(., a52, a54, a55) == 1, na.rm = TRUE),
+    crimedselfneg = rowSums(dplyr::select(., b52, b54, b55) == 1, na.rm = TRUE),
+    medself_nds = ifelse(crimedselfneg > 0, 1, 0),
+    
+    medoth_events = rowSums(dplyr::select(., a53, a56, a57, a58) == 1, na.rm = TRUE),
+    crimedothneg = rowSums(dplyr::select(., b53, b56, b57, b58) == 1, na.rm = TRUE),
+    medoth_nds = ifelse(crimedothneg > 0, 1, 0),
+    
+    home_events = rowSums(dplyr::select(., a59, a60, a61, a62, a63, a64, a13) == 1, na.rm = TRUE),
+    crihomeneg = rowSums(dplyr::select(., b59, b60, b61, b62, b63, b64, b13) == 1, na.rm = TRUE),
+    home_nds = ifelse(crihomeneg > 0, 1, 0),
+    
+    prej_events = rowSums(dplyr::select(., a66, a67, a68, a69, a70) == 1, na.rm = TRUE),
+    criprejneg = rowSums(dplyr::select(., b66, b67, b68, b69, b70) == 1, na.rm = TRUE),
+    prej_nds = ifelse(criprejneg > 0, 1, 0),
+    
+    auth_events = rowSums(dplyr::select(., a74, a28, a65) == 1, na.rm = TRUE),
+    criauthneg = rowSums(dplyr::select(., b74, b28, b65) == 1, na.rm = TRUE),
+    auth_nds = ifelse(criauthneg > 0, 1, 0),
+    
+    # Other specific negative events
+    oth_events = rowSums(dplyr::select(., a25, a26, a50, a51, a23) == 1, na.rm = TRUE),
+    crireadneg = ifelse(b25 == 1, 1, 0),
+    cricomneg = ifelse(b26 == 1, 1, 0),
+    cridrugneg = ifelse(b50 == 1, 1, 0),
+    cripdrugneg = ifelse(b51 == 1, 1, 0),
+    crikidneg = ifelse(b23 == 1, 1, 0),
+    criothneg = rowSums(dplyr::select(., crireadneg, cricomneg, cridrugneg, cripdrugneg, crikidneg) == 1, na.rm = TRUE),
+    oth_nds = ifelse(criothneg > 0, 1, 0)
+  )%>%
+  
+  # Summing across all domain scores
+  mutate(
+    total_events = rowSums(
+      dplyr::select(., fin_events, leg_events, car_events, rel_events, homesf_events,
+             neighsf_events, medself_events, medoth_events, home_events, prej_events, 
+             auth_events, oth_events), 
+  na.rm = TRUE),
+    
+total_negative_responses = rowSums(
+  dplyr::select(., crifinneg, crilegalneg, cricareerneg, crirelneg, crihomesafeneg, 
+         crineighsafeneg, crimedselfneg, crimedothneg, crihomeneg, criprejneg, 
+         criauthneg, criothneg), 
+  na.rm = TRUE),
+    
+sum_nds = rowSums(
+  select(., fin_nds, leg_nds, car_nds, rel_nds, homesf_nds, 
+         neighsf_nds,medself_nds, medoth_nds, home_nds, prej_nds, 
+         auth_nds, oth_nds), 
+  na.rm = TRUE)) %>%
+  
+  # whether event was experienced 
+  mutate(
+    experienced_auth = ifelse(auth_events > 0, 1, 0),
+    experienced_fin = ifelse(fin_events > 0, 1, 0),
+    experienced_leg = ifelse(leg_events > 0, 1, 0),
+    experienced_car = ifelse(car_events > 0, 1, 0),
+    experienced_rel = ifelse(rel_events > 0, 1, 0),
+    experienced_homesf = ifelse(homesf_events > 0, 1, 0),
+    experienced_neighsf = ifelse(neighsf_events > 0, 1, 0),
+    experienced_medself = ifelse(medself_events > 0, 1, 0),
+    experienced_medoth = ifelse(medoth_events > 0, 1, 0),
+    experienced_home = ifelse(home_events > 0, 1, 0),
+    experienced_prej = ifelse(prej_events > 0, 1, 0),
+    experienced_oth = ifelse(oth_events > 0, 1, 0)
+  ) %>%
+  
+ # Change NDS to no event if no event in the domain was experienced (essentially add NA for negative event if event didn't occur)
+  mutate(
+    auth_nds = ifelse(experienced_auth == 1, auth_nds, "No Event"),
+    fin_nds = ifelse(experienced_fin == 1, fin_nds, "No Event"),
+    leg_nds = ifelse(experienced_leg == 1, leg_nds, "No Event"),
+    car_nds = ifelse(experienced_car == 1, car_nds, "No Event"),
+    rel_nds = ifelse(experienced_rel == 1, rel_nds, "No Event"),
+    homesf_nds = ifelse(experienced_homesf == 1, homesf_nds, "No Event"),
+    neighsf_nds = ifelse(experienced_neighsf == 1, neighsf_nds, "No Event"),
+    medself_nds = ifelse(experienced_medself == 1, medself_nds, "No Event"),
+    medoth_nds = ifelse(experienced_medoth == 1, medoth_nds, "No Event"),
+    home_nds = ifelse(experienced_home == 1, home_nds, "No Event"),
+    prej_nds = ifelse(experienced_prej == 1, prej_nds, "No Event"),
+    oth_nds = ifelse(experienced_oth == 1, oth_nds, "No Event")
+  ) %>%
+  
+  # Change negative events experienced to "no event" if no event in the domain was experienced 
+  mutate(
+    criauthneg = ifelse(experienced_auth == 1, criauthneg, "No Event"),
+    crifinneg = ifelse(experienced_fin == 1, crifinneg, "No Event"),
+    crilegalneg = ifelse(experienced_leg == 1, crilegalneg, "No Event"),
+    cricareerneg = ifelse(experienced_car == 1, cricareerneg, "No Event"),
+    crirelneg = ifelse(experienced_rel == 1, crirelneg, "No Event"),
+    crihomesafeneg = ifelse(experienced_homesf == 1, crihomesafeneg, "No Event"),
+    crineighsafeneg = ifelse(experienced_neighsf == 1, crineighsafeneg, "No Event"),
+    crimedselfneg = ifelse(experienced_medself == 1, crimedselfneg, "No Event"),
+    crimedothneg = ifelse(experienced_medoth == 1, crimedothneg, "No Event"),
+    crihomeneg = ifelse(experienced_home == 1, crihomeneg, "No Event"),
+    criprejneg = ifelse(experienced_prej == 1, criprejneg, "No Event"),
+    criothneg = ifelse(experienced_oth == 1, criothneg, "No Event")
+  ) %>%
+  
+mutate(
+    # Resilience score based on total events and total negative responses
+    resilience_score = ifelse(total_events > 0, 1 - (total_negative_responses / total_events), NA)) 
+
+
+
+
+
+###################### Distribution of Sum NDS Score ##########################
+
+ggplot(crisis_recode, aes(x = sum_nds)) +
+  geom_histogram(binwidth = 1, fill = "blue", color = "black", alpha = 0.5) +
+  scale_x_continuous(breaks = seq(0, max(crisis_recode$sum_nds, na.rm = TRUE), by = 1)) + 
+  labs(title = "Distribution of Sum Negative Domain Scores (NDS)",
+       x = "Sum of NDS",
+       y = "Count") +
+  theme_bw()
+  
+
+
+######################### Create NDS Categories ###############################
+
+# Ae-Ngibise et al (2019) - Prenatal maternal stress and birth outcomes in rural Ghana
+# categorized sum nds in this way**
+
+crisis_recode <- crisis_recode %>%
+    mutate(sum_nds_category = factor(
+    case_when(sum_nds <= 2 ~ "low",
+              sum_nds >= 3 & sum_nds <= 5 ~ "moderate",
+              sum_nds >= 6 ~ "high"),
+    levels = c("low", "moderate", "high"),
+    ordered = TRUE
+  ))
+
+
+
+# check categorical variable creation
+
+crisis_recode %>%
+  select(sum_nds, sum_nds_category) %>%
+  view()
+
+
+# Check counts 
+counts <- crisis_recode %>%
+  count(sum_nds_category)  
+
+
+# Print to console 
+kable(counts, caption = "Counts of NDS Categories")
+
+# Note -- very similar to Ae-Ngibise et al (2019) results 
+
+
+
+######### Apply labels after creating crisis_recode for better recall#####
+var_label(crisis_recode$criauthneg) <- "Sum of prehome authority negative events"
+var_label(crisis_recode$cricareerneg) <- "Sum of prehome career negative events"
+var_label(crisis_recode$crifinneg) <- "Sum of prehome financial negative events"
+var_label(crisis_recode$crihomeneg) <- "Sum of prehome home negative events"
+var_label(crisis_recode$crihomesafeneg) <- "Sum of prehome home safety negative events"
+var_label(crisis_recode$crilegalneg) <- "Sum of prehome legal negative events"
+var_label(crisis_recode$crimedselfneg) <- "Sum of prehome self medical issues negative events"
+var_label(crisis_recode$crimedothneg) <- "Sum of prehome other medical issues negative events"
+var_label(crisis_recode$crineighsafeneg) <- "Sum of prehome neighborhood safety negative events"
+var_label(crisis_recode$crirelneg) <- "Sum of prehome relationship negative events"
+var_label(crisis_recode$criprejneg) <- "Sum of prehome prejudice negative events"
+
+var_label(crisis_recode$auth_nds) <- "Prehome authority negative domain score if ANY neg response"
+var_label(crisis_recode$car_nds) <- "Prehome career negative domain score if ANY neg response"
+var_label(crisis_recode$fin_nds) <- "Prehome financial negative domain score if ANY neg response"
+var_label(crisis_recode$home_nds) <- "Prehome home negative domain score if ANY neg response"
+var_label(crisis_recode$homesf_nds) <- "Prehome home safety negative domain score if ANY neg response"
+var_label(crisis_recode$leg_nds) <- "Prehome legal negative domain score if ANY neg response"
+var_label(crisis_recode$medself_nds) <- "Prehome self medical issues negative domain score if ANY neg response"
+var_label(crisis_recode$medoth_nds) <- "Prehome other medical issues negative domain score if ANY neg response"
+var_label(crisis_recode$neighsf_nds) <- "Prehome neighborhood safety negative domain score if ANY neg response"
+var_label(crisis_recode$rel_nds) <- "Prehome relationship negative domain score if ANY neg response"
+var_label(crisis_recode$prej_nds) <- "Prehome prejudice negative domain score if ANY neg response"
+
+
+```
+
+
+
+
+# Exposure 
+##### Mean WBGT Trimester averages
+
+```{r}
+
+# Mean WBGT for the first trimester
+# Mean WBGT for the second trimester 
+# Mean WBGT for the third trimester
+# Mean WBGT for the entire pregnancy
+
+
+graphs_wbgt_averages <- wbgt_graphs_preg_and_preconception %>%
+  rowwise() %>% 
+  mutate(
+    wbgt_pre_conception_avg = mean(c_across(WBGT_temp.1:WBGT_temp.60), na.rm = TRUE), 
+    wbgt_first_trimester_avg = mean(c_across(WBGT_temp.61:WBGT_temp.140), na.rm = TRUE),
+    wbgt_second_trimester_avg = mean(c_across(WBGT_temp.141:WBGT_temp.220), na.rm = TRUE),
+    wbgt_third_trimester_avg = mean(c_across(WBGT_temp.221:ncol(.)), na.rm = TRUE),
+    wbgt_pregnancy_avg = mean(c_across(WBGT_temp.61:ncol(.)), na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  select(mstudyid, 
+         wbgt_pre_conception_avg, 
+         wbgt_first_trimester_avg, 
+         wbgt_second_trimester_avg, 
+         wbgt_third_trimester_avg, 
+         wbgt_pregnancy_avg)
+
+
+
+# Join Exposure data to sum pss scores
+pss_wbgt_averages <- pss_final %>%
+  left_join(graphs_wbgt_averages, by = "mstudyid")
+
+
+# Summary stats
+summary(pss_wbgt_averages)
+
+
+
+########################### Mean PSS-4 scores by trimester ##########################
+pss_final %>%
+  group_by(term_at_survey) %>%
+  summarise(
+    n = sum(!is.na(pss4_total)),
+    mean_pss = mean(pss4_total, na.rm = TRUE),
+    sd_pss = sd(pss4_total, na.rm = TRUE))
+
+
+
+
+
+
+
+########################### 
+
+pss_wbgt_dates <- pss_final %>%
+  left_join(graphs_wbgt_averages, by = "mstudyid") %>%
+  mutate(
+    matching_wbgt = case_when(
+      term_at_survey == "first_trimester" ~ wbgt_first_trimester_avg,
+      term_at_survey == "second_trimester" ~ wbgt_second_trimester_avg,
+      term_at_survey == "third_trimester" ~ wbgt_third_trimester_avg,
+      TRUE ~ NA_real_
+    )
+  )
+
+
+
+
+
+pss_wbgt_dates %>%
+  filter(term_at_survey %in% c("first_trimester",
+                               "second_trimester",
+                               "third_trimester")) %>%
+  group_by(term_at_survey) %>%
+
+
+  summarise(
+    n                 = n(),
+    ## PSS-4 outcome
+    mean_pss          = mean(pss4_total,    na.rm = TRUE),
+    sd_pss            = sd(pss4_total,      na.rm = TRUE),
+    median_pss        = median(pss4_total,  na.rm = TRUE),
+    iqr_pss           = IQR(pss4_total,     na.rm = TRUE),
+    ## WBGT exposure
+    mean_wbgt         = mean(matching_wbgt, na.rm = TRUE),
+    sd_wbgt           = sd(matching_wbgt,   na.rm = TRUE),
+    median_wbgt       = median(matching_wbgt, na.rm = TRUE),
+    iqr_wbgt          = IQR(matching_wbgt,  na.rm = TRUE)
+  )
+
+
+
+
+```
+
+
+

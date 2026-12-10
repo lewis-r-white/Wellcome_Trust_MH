@@ -1,0 +1,1878 @@
+---
+title: "Temp MH New 2025 Analyses"
+output: 
+  html_document:
+    toc: true
+    toc_depth: 6
+    toc_float: true
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# Load necessary libraries
+library(readxl)     # reading Excel files
+library(tidyverse)      # data manipulation
+library(labelled)   # labeling columns 
+library(here) # file paths
+library(haven)
+library(stargazer)
+library(dlnm)
+library(data.table)
+library(forcats) # For reordering factor levels
+library(broom)
+library(MASS)
+library(brant) # test proportional odds assumption for ordinal logistic regression
+library(gt)
+library(patchwork)
+# source in code to load and clean data
+
+## override mass::select and use dplyr as default
+select <- dplyr::select 
+
+source(here("data_cleaning", "clean_stress_data.R")) # pss_recode and crisis_recode and the output datasets of interest
+
+source(here("data_cleaning", "clean_actigraphy_data.R")) # actigraphy_simple_full is dataset of interest
+
+
+# load selected temp data
+era5 <- read_csv(here("data", "GRAPHS-ERA5-CHIRPS", "GRAPHS-ERA5-Heatstress-Tw-1991missing.csv")) %>%
+  filter(date > as.Date("2013-01-01")) %>%
+  mutate(community = case_when(community == "AKORA/AT" ~ "AKORA",
+                               TRUE ~ community)) %>%
+  mutate(wbgt_delta = max_wbgt - min_wbgt)
+
+# load in precip data 
+precip <- read_csv("/Users/lewiswhite/CHAP_columbia/Wellcome_Trust_MH/data/GRAPHS-ERA5-CHIRPS/GRAPHS-CHIRPS-Precip.csv") 
+
+precip_clean <- precip %>%
+  select(community, date, precip) %>%
+  filter(date > as.Date("2013-01-01")) %>%
+  mutate(date = lubridate::ymd(date),
+         month = lubridate::month(date))%>%
+  mutate(community = case_when(community == "AKORA/AT" ~ "AKORA",
+                               TRUE ~ community))
+
+# check definition of rainy season 
+precip_summary <- precip_clean %>%
+  group_by(month) %>%
+  summarise(total_precip = sum(precip))
+
+
+# load selected temp data
+WBGT_daily_max <- era5 %>%
+  dplyr::select(community, date, max_wbgt)  # select relevant columns
+
+WBGT_daily_mean <- era5 %>%
+  dplyr::select(community, date, mean_wbgt)  # select relevant columns
+
+WBGT_daily_min <- era5 %>%
+  dplyr::select(community, date, min_wbgt)  # select relevant columns
+
+```
+
+
+## Sum NDS Category
+
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+### LOAD THE CRYSIS DATA
+
+## CRYSIS data
+crisis_simple <- crisis_recode %>%
+  mutate(
+    quessetdt = sprintf("%04d", quessetdt),  # Ensure quassetdt has 4 digits
+    quessetdt = sub("(\\d{2})(\\d{2})", "\\1:\\2", quessetdt),  # Insert colon
+    survey_datetime = as.POSIXct(paste(quessetd, quessetdt), format = "%Y-%m-%d %H:%M")) %>%
+    select(mstudyid, fin_events:survey_datetime, neg_fin_groups, neg_rel_groups, neg_home_groups, datdeliv:survey_pre_post_birth, gestage_days, date_conception, married, wealthindex, age, bmi, medlev, fan, pregchn) %>%
+  select(-c(crireadneg:crikidneg)) %>%
+  mutate(month_delivery = lubridate::month(datdeliv),
+         season_delivery = case_when(month_delivery %in% c(4,5,6,7,8,9,10) ~ "wet", 
+                                     month_delivery %in% c(1,2,3,11,12) ~"dry",
+                                     TRUE ~ NA)) %>%
+  mutate(survey_date = as.Date(survey_datetime))  # Extract the date part of survey_datetime
+
+```
+
+
+### Max WBGT
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+
+## Create Daily Lag Frame:
+max_gestation_days <- 259
+pre_conception_days <- 30
+
+crisis_term <- crisis_simple %>% 
+  filter(gestage_days >= max_gestation_days) # ~37 weeks
+
+
+# Function to process temperature data for the selected metric
+process_temperature_data <- function(era5_data, metric) {
+  era5_data %>%
+    select(community, date, !!sym(metric)) %>%
+    rename(temp_metric = !!sym(metric)) %>%
+    distinct()
+}
+
+# Process temp data
+temp_data_clean <- process_temperature_data(era5_data = era5, metric = "max_wbgt")
+
+
+
+# Generate lags relative to conception
+create_conception_aligned_lags <- function(df, temp_df) {
+  df %>%
+    select(mstudyid, vname, date_conception) %>%
+    rowwise() %>%
+    mutate(day_relative = list(-pre_conception_days:max_gestation_days),
+           date = list(date_conception + day_relative)) %>%
+    unnest(c(day_relative, date)) %>%
+    left_join(temp_df, by = c("vname" = "community", "date" = "date"))  # join temp
+}
+
+
+temp_lags_long <- create_conception_aligned_lags(crisis_term, temp_data_clean)
+
+# Step 4: Pivot to wide format (like DLNM expects)
+temperature_lags_wide <- temp_lags_long %>%
+  select(mstudyid, date_conception, day_relative, temp_metric) %>%
+  pivot_wider(
+    names_from = day_relative,
+    values_from = temp_metric,
+    names_prefix = "day_"
+  ) %>%
+  left_join(crisis_term %>% select(mstudyid, sum_nds_category, neg_fin_groups, neg_rel_groups, neg_home_groups, age, bmi, wealthindex, pregchn, season_delivery), by = "mstudyid") %>%
+  filter(!is.na(day_0))
+
+temp_data_matrix <- temperature_lags_wide %>%
+  select(starts_with("day_")) %>%
+  as.matrix()
+
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+# ordered logistic regression model
+model_polr <- polr(
+  formula = sum_nds_category ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data = temperature_lags_wide,
+  method = "logistic" 
+)
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model_polr, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on Log Odds \nof Higher Stress Category Relative \nto Median Max Temperature (",temp_median, "°C)"), 
+  xlab = "Max Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change in \nLog Odds", cex.main = 0.8)
+)
+```
+
+
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+plot_lag_effect_for_percentile <- function(cpred, percentile, temp_data_matrix, temp_median,
+                                           xlab = "Days Relative to Conception (0 = 30 Days Before)",
+                                           ylab = "Change in Log Odds of Higher Stress Category") {
+  
+  # Get temperature at desired percentile
+  temp_value <- round(quantile(as.vector(temp_data_matrix), percentile / 100), 1)
+  
+  # Extract effect estimates and CI for that temperature
+  matfit <- cpred$matfit[rownames(cpred$matfit) == temp_value, ]
+  matlow <- cpred$matlow[rownames(cpred$matlow) == temp_value, ]
+  mathigh <- cpred$mathigh[rownames(cpred$mathigh) == temp_value, ]
+  
+  # Clean lag names
+  names(matfit) <- names(matlow) <- names(mathigh) <- sub("lag", "", names(matfit))
+  
+  # Create plot
+  plot(
+    x = as.numeric(names(matfit)),
+    y = matfit,
+    type = "l",
+    lwd = 2,
+    ylim = c(min(matlow), max(mathigh)),
+    xlab = xlab,
+    ylab = ylab,
+    main = paste0("Effect of ", temp_value, "\u00B0C (", percentile, "th Percentile) \nvs Median (", temp_median, "\u00B0C)")
+  )
+  
+  # Add shaded confidence interval
+  polygon(
+    x = c(as.numeric(names(mathigh)), rev(as.numeric(names(matlow)))),
+    y = c(mathigh, rev(matlow)),
+    col = rgb(0, 0, 0, alpha = 0.2),
+    border = NA
+  )
+  
+  abline(h = 0, lty = 2)
+  
+  # Return data frame if needed
+  return(invisible(data.frame(
+    lag = as.numeric(names(matfit)),
+    effect = matfit,
+    ci_low = matlow,
+    ci_high = mathigh,
+    temp_value = temp_value,
+    percentile = percentile
+  )))
+}
+
+
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile(cpred, 1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 99, temp_data_matrix, temp_median)
+```
+
+
+#### Financial Negative Event 
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+# ordered logistic regression model
+model_polr <- polr(
+  formula = neg_fin_groups ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data = temperature_lags_wide,
+  method = "logistic" 
+)
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model_polr, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on Log Odds \nof Higher Financial Stress Category Relative \nto Median Max Temperature (",temp_median, "°C)"), 
+  xlab = "Max Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change in \nLog Odds", cex.main = 0.8)
+)
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile(cpred, 1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 99, temp_data_matrix, temp_median)
+```
+
+#### Relationship Negative Event 
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+# ordered logistic regression model
+model_polr <- polr(
+  formula = neg_rel_groups ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data = temperature_lags_wide,
+  method = "logistic" 
+)
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model_polr, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on Log Odds \nof Higher Relationship Stress Category Relative \nto Median Max Temperature (",temp_median, "°C)"), 
+  xlab = "Max Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change in \nLog Odds", cex.main = 0.8)
+)
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile(cpred, 1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 99, temp_data_matrix, temp_median)
+```
+
+
+#### Home Negative Event 
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+
+# ordered logistic regression model
+model_glm <- glm(
+  neg_home_groups ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data   = temperature_lags_wide,
+  family = binomial(link = "logit")
+)
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred <- crosspred(
+  cb,
+  model_glm,
+  ci.level = 0.95,
+  cen = temp_median,
+  by = 0.1,
+)
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on Odds Ratio \nof Home Stress Relative \nto Median Max Temperature (",temp_median, "°C)"), 
+  xlab = "Max Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Odds ratio \n(vs median)", cex.main = 0.8)
+)
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# --- Helpers (RR scale only) -----------------------------------------------
+
+.get_rr <- function(cpred) {
+  if (is.null(cpred$matRRfit) || is.null(cpred$matRRlow) || is.null(cpred$matRRhigh)) {
+    stop("cpred does not contain RR matrices. Re-run crosspred() normally (no 'type=' arg).")
+  }
+  list(fit = cpred$matRRfit, low = cpred$matRRlow, high = cpred$matRRhigh)
+}
+
+.closest_row <- function(row_names_num, target) {
+  # returns index of closest row by numeric distance
+  which.min(abs(row_names_num - target))
+}
+
+# --- Main: percentile lag plot on RR scale to match heatmap ----------------
+
+plot_lag_effect_for_percentile_rr <- function(
+  cpred, percentile, temp_data_matrix, temp_median,
+  xlab = "Days Relative to Conception (0 = 30 Days Before)",
+  ylab = "Relative Risk (vs median temperature)",
+  highlight_signif = TRUE,  # mark lags where CI excludes 1
+  point_cex = 0.7
+) {
+  rr <- .get_rr(cpred)
+
+  # Temperature for the requested percentile (from your data)
+  target_temp <- as.numeric(quantile(as.vector(temp_data_matrix), percentile/100, na.rm = TRUE))
+
+  # Find the closest available prediction row in cpred (rows are temps)
+  temps_in_cpred <- as.numeric(rownames(rr$fit))
+  if (anyNA(temps_in_cpred)) stop("Row names of cpred RR matrices must be numeric temperatures.")
+  idx <- .closest_row(temps_in_cpred, target_temp)
+  picked_temp <- temps_in_cpred[idx]
+
+  # Extract RR and CI across lags for that temperature
+  rr_fit  <- as.numeric(rr$fit [idx, ])
+  rr_low  <- as.numeric(rr$low [idx, ])
+  rr_high <- as.numeric(rr$high[idx, ])
+
+  # Lag axis from column names like "lag0", "lag1", ...
+  lag_vals <- as.numeric(sub("lag", "", colnames(rr$fit)))
+
+  # y-limits from finite values
+  yy_min <- min(rr_low [is.finite(rr_low )], na.rm = TRUE)
+  yy_max <- max(rr_high[is.finite(rr_high)], na.rm = TRUE)
+
+  # Plot RR curve + CI ribbon
+  plot(lag_vals, rr_fit, type = "l", lwd = 2,
+       ylim = c(yy_min, yy_max),
+       xlab = xlab, ylab = ylab,
+       main = paste0("Effect of ", round(picked_temp, 1), "°C (", percentile,
+                     "th percentile) vs median (", round(temp_median, 1), "°C)"))
+  polygon(c(lag_vals, rev(lag_vals)),
+          c(rr_high,  rev(rr_low)),
+          col = rgb(0, 0, 0, 0.2), border = NA)
+
+  # Baseline for RR
+  abline(h = 1, lty = 2)
+
+  # highlight lags where CI excludes 1 (statistically significant)
+  if (isTRUE(highlight_signif)) {
+    sig_hi <- which(rr_low  > 1 & is.finite(rr_low))
+    sig_lo <- which(rr_high < 1 & is.finite(rr_high))
+    if (length(sig_hi)) points(lag_vals[sig_hi], rr_fit[sig_hi], pch = 16, cex = point_cex)
+    if (length(sig_lo)) points(lag_vals[sig_lo], rr_fit[sig_lo], pch = 16, cex = point_cex)
+    legend("topright", inset = 0.01, bty = "n",
+           legend = c("CI excludes 1"), pch = 16, cex = 0.8)
+  }
+
+  invisible(data.frame(
+    lag = lag_vals,
+    RR = rr_fit,
+    ci_low = rr_low,
+    ci_high = rr_high,
+    temp_value = picked_temp,
+    percentile = percentile
+  ))
+}
+
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile_rr(cpred,  1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_rr(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_rr(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_rr(cpred, 99, temp_data_matrix, temp_median)
+```
+
+
+### Mean WBGT
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+## Create Daily Lag Frame:
+max_gestation_days <- 259
+pre_conception_days <- 30
+
+crisis_term <- crisis_simple %>% 
+  filter(gestage_days >= max_gestation_days) # ~37 weeks
+
+
+# Function to process temperature data for the selected metric
+process_temperature_data <- function(era5_data, metric) {
+  era5_data %>%
+    select(community, date, !!sym(metric)) %>%
+    rename(temp_metric = !!sym(metric)) %>%
+    distinct()
+}
+
+# Process temp data
+temp_data_clean <- process_temperature_data(era5_data = era5, metric = "mean_wbgt")
+
+
+
+# Generate lags relative to conception
+create_conception_aligned_lags <- function(df, temp_df) {
+  df %>%
+    select(mstudyid, vname, date_conception) %>%
+    rowwise() %>%
+    mutate(day_relative = list(-pre_conception_days:max_gestation_days),
+           date = list(date_conception + day_relative)) %>%
+    unnest(c(day_relative, date)) %>%
+    left_join(temp_df, by = c("vname" = "community", "date" = "date"))  # join temp
+}
+
+
+temp_lags_long <- create_conception_aligned_lags(crisis_term, temp_data_clean)
+
+# Step 4: Pivot to wide format (like DLNM expects)
+temperature_lags_wide <- temp_lags_long %>%
+  select(mstudyid, date_conception, day_relative, temp_metric) %>%
+  pivot_wider(
+    names_from = day_relative,
+    values_from = temp_metric,
+    names_prefix = "day_"
+  ) %>%
+  left_join(crisis_term %>% select(mstudyid, sum_nds_category, neg_fin_groups, neg_rel_groups, neg_home_groups, age, bmi, wealthindex, season_delivery, pregchn), by = "mstudyid") %>%
+  filter(!is.na(day_0))
+
+temp_data_matrix <- temperature_lags_wide %>%
+  select(starts_with("day_")) %>%
+  as.matrix()
+
+
+
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+# ordered logistic regression model
+model_polr <- polr(
+  formula = sum_nds_category ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data = temperature_lags_wide,
+  method = "logistic" 
+)
+
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model_polr, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on Log Odds \nof Higher Stress Category Relative \nto Median Mean Temperature (",temp_median, "°C)"), 
+  xlab = "Mean Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change in \nLog Odds", cex.main = 0.8)
+)
+
+
+
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile(cpred, 1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 99, temp_data_matrix, temp_median)
+```
+
+
+
+#### Financial Negative Event 
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+# ordered logistic regression model
+model_polr <- polr(
+  formula = neg_fin_groups ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data = temperature_lags_wide,
+  method = "logistic" 
+)
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model_polr, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on Log Odds \nof Higher Financial Stress Category Relative \nto Median Mean Temperature (",temp_median, "°C)"), 
+  xlab = "Max Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change in \nLog Odds", cex.main = 0.8)
+)
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile(cpred, 1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 99, temp_data_matrix, temp_median)
+```
+
+#### Relationship Negative Event 
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+# ordered logistic regression model
+model_polr <- polr(
+  formula = neg_rel_groups ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data = temperature_lags_wide,
+  method = "logistic" 
+)
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model_polr, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on Log Odds \nof Higher Relationship Stress Category Relative \nto Median Mean Temperature (",temp_median, "°C)"), 
+  xlab = "Max Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change in \nLog Odds", cex.main = 0.8)
+)
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile(cpred, 1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 99, temp_data_matrix, temp_median)
+```
+
+
+#### Home Negative Event 
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+
+# ordered logistic regression model
+model_glm <- glm(
+  neg_home_groups ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data   = temperature_lags_wide,
+  family = binomial(link = "logit")
+)
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred <- crosspred(
+  cb,
+  model_glm,
+  ci.level = 0.95,
+  cen = temp_median,
+  by = 0.1,
+)
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on Odds Ratio \nof Home Stress Relative \nto Median Mean Temperature (",temp_median, "°C)"), 
+  xlab = "Max Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Odds Ratio \n(vs median)", cex.main = 0.8)
+)
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile_rr(cpred,  1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_rr(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_rr(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_rr(cpred, 99, temp_data_matrix, temp_median)
+```
+
+
+### Min WBGT
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+## Create Daily Lag Frame:
+max_gestation_days <- 259
+pre_conception_days <- 30
+
+crisis_term <- crisis_simple %>% 
+  filter(gestage_days >= max_gestation_days) # ~37 weeks
+
+
+# Function to process temperature data for the selected metric
+process_temperature_data <- function(era5_data, metric) {
+  era5_data %>%
+    select(community, date, !!sym(metric)) %>%
+    rename(temp_metric = !!sym(metric)) %>%
+    distinct()
+}
+
+# Process temp data
+temp_data_clean <- process_temperature_data(era5_data = era5, metric = "min_wbgt")
+
+
+
+# Generate lags relative to conception
+create_conception_aligned_lags <- function(df, temp_df) {
+  df %>%
+    select(mstudyid, vname, date_conception) %>%
+    rowwise() %>%
+    mutate(day_relative = list(-pre_conception_days:max_gestation_days),
+           date = list(date_conception + day_relative)) %>%
+    unnest(c(day_relative, date)) %>%
+    left_join(temp_df, by = c("vname" = "community", "date" = "date"))  # join temp
+}
+
+
+temp_lags_long <- create_conception_aligned_lags(crisis_term, temp_data_clean)
+
+# Step 4: Pivot to wide format (like DLNM expects)
+temperature_lags_wide <- temp_lags_long %>%
+  select(mstudyid, date_conception, day_relative, temp_metric) %>%
+  pivot_wider(
+    names_from = day_relative,
+    values_from = temp_metric,
+    names_prefix = "day_"
+  ) %>%
+  left_join(crisis_term %>% select(mstudyid, sum_nds_category, neg_fin_groups, neg_rel_groups, neg_home_groups, age, bmi, wealthindex, season_delivery, pregchn), by = "mstudyid") %>%
+  filter(!is.na(day_0))
+
+temp_data_matrix <- temperature_lags_wide %>%
+  select(starts_with("day_")) %>%
+  as.matrix()
+
+
+
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+# ordered logistic regression model
+model_polr <- polr(
+  formula = sum_nds_category ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data = temperature_lags_wide,
+  method = "logistic" 
+)
+
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model_polr, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on Log Odds \nof Higher Stress Category Relative \nto Median Min Temperature (",temp_median, "°C)"), 
+  xlab = "Min Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change in \nLog Odds", cex.main = 0.8)
+)
+
+
+
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile(cpred, 1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 99, temp_data_matrix, temp_median)
+```
+
+
+#### Financial Negative Event 
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+# ordered logistic regression model
+model_polr <- polr(
+  formula = neg_fin_groups ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data = temperature_lags_wide,
+  method = "logistic" 
+)
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model_polr, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on Log Odds \nof Higher Financial Stress Category Relative \nto Median Min Temperature (",temp_median, "°C)"), 
+  xlab = "Max Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change in \nLog Odds", cex.main = 0.8)
+)
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile(cpred, 1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 99, temp_data_matrix, temp_median)
+```
+
+#### Relationship Negative Event 
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+# ordered logistic regression model
+model_polr <- polr(
+  formula = neg_rel_groups ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data = temperature_lags_wide,
+  method = "logistic" 
+)
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model_polr, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on Log Odds \nof Higher Relationship Stress Category Relative \nto Median Min Temperature (",temp_median, "°C)"), 
+  xlab = "Max Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change in \nLog Odds", cex.main = 0.8)
+)
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile(cpred, 1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 99, temp_data_matrix, temp_median)
+```
+
+
+#### Home Negative Event 
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+
+# ordered logistic regression model
+model_glm <- glm(
+  neg_home_groups ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data   = temperature_lags_wide,
+  family = binomial(link = "logit")
+)
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred <- crosspred(
+  cb,
+  model_glm,
+  ci.level = 0.95,
+  cen = temp_median,
+  by = 0.1,
+)
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on Odd Ratio \nof Home Stress Relative \nto Median Min Temperature (",temp_median, "°C)"), 
+  xlab = "Max Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Odds Ratio \n(vs median)", cex.main = 0.8)
+)
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile_rr(cpred,  1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_rr(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_rr(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_rr(cpred, 99, temp_data_matrix, temp_median)
+```
+
+
+
+
+### WBGT Delta (max-min temp) to examine effect of cooling
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+## Create Daily Lag Frame:
+max_gestation_days <- 259
+pre_conception_days <- 30
+
+crisis_term <- crisis_simple %>% 
+  filter(gestage_days >= max_gestation_days) # ~37 weeks
+
+
+# Function to process temperature data for the selected metric
+process_temperature_data <- function(era5_data, metric) {
+  era5_data %>%
+    select(community, date, !!sym(metric)) %>%
+    rename(temp_metric = !!sym(metric)) %>%
+    distinct()
+}
+
+# Process temp data
+temp_data_clean <- process_temperature_data(era5_data = era5, metric = "wbgt_delta")
+
+
+
+# Generate lags relative to conception
+create_conception_aligned_lags <- function(df, temp_df) {
+  df %>%
+    select(mstudyid, vname, date_conception) %>%
+    rowwise() %>%
+    mutate(day_relative = list(-pre_conception_days:max_gestation_days),
+           date = list(date_conception + day_relative)) %>%
+    unnest(c(day_relative, date)) %>%
+    left_join(temp_df, by = c("vname" = "community", "date" = "date"))  # join temp
+}
+
+
+temp_lags_long <- create_conception_aligned_lags(crisis_term, temp_data_clean)
+
+# Step 4: Pivot to wide format (like DLNM expects)
+temperature_lags_wide <- temp_lags_long %>%
+  select(mstudyid, date_conception, day_relative, temp_metric) %>%
+  pivot_wider(
+    names_from = day_relative,
+    values_from = temp_metric,
+    names_prefix = "day_"
+  ) %>%
+  left_join(crisis_term %>% select(mstudyid, sum_nds_category, neg_fin_groups, neg_rel_groups, neg_home_groups, age, bmi, wealthindex, pregchn, season_delivery), by = "mstudyid") %>%
+  filter(!is.na(day_0))
+
+temp_data_matrix <- temperature_lags_wide %>%
+  select(starts_with("day_")) %>%
+  as.matrix()
+
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+# ordered logistic regression model
+model_polr <- polr(
+  formula = sum_nds_category ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data = temperature_lags_wide,
+  method = "logistic" 
+)
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model_polr, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature Delta and Lag on Log Odds \nof Higher Stress Category Relative \nto Median Delta Temperature (",temp_median, "°C)"), 
+  xlab = "Temperature Delta (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change in \nLog Odds", cex.main = 0.8)
+)
+```
+
+
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+plot_lag_effect_for_percentile <- function(cpred, percentile, temp_data_matrix, temp_median,
+                                           xlab = "Days Relative to Conception (0 = 30 Days Before)",
+                                           ylab = "Change in Log Odds of Higher Stress Category") {
+  
+  # Get temperature at desired percentile
+  temp_value <- round(quantile(as.vector(temp_data_matrix), percentile / 100), 1)
+  
+  # Extract effect estimates and CI for that temperature
+  matfit <- cpred$matfit[rownames(cpred$matfit) == temp_value, ]
+  matlow <- cpred$matlow[rownames(cpred$matlow) == temp_value, ]
+  mathigh <- cpred$mathigh[rownames(cpred$mathigh) == temp_value, ]
+  
+  # Clean lag names
+  names(matfit) <- names(matlow) <- names(mathigh) <- sub("lag", "", names(matfit))
+  
+  # Create plot
+  plot(
+    x = as.numeric(names(matfit)),
+    y = matfit,
+    type = "l",
+    lwd = 2,
+    ylim = c(min(matlow), max(mathigh)),
+    xlab = xlab,
+    ylab = ylab,
+    main = paste0("Effect of ", temp_value, "\u00B0C (", percentile, "th Percentile) \nvs Median (", temp_median, "\u00B0C)")
+  )
+  
+  # Add shaded confidence interval
+  polygon(
+    x = c(as.numeric(names(mathigh)), rev(as.numeric(names(matlow)))),
+    y = c(mathigh, rev(matlow)),
+    col = rgb(0, 0, 0, alpha = 0.2),
+    border = NA
+  )
+  
+  abline(h = 0, lty = 2)
+  
+  # Return data frame if needed
+  return(invisible(data.frame(
+    lag = as.numeric(names(matfit)),
+    effect = matfit,
+    ci_low = matlow,
+    ci_high = mathigh,
+    temp_value = temp_value,
+    percentile = percentile
+  )))
+}
+
+
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile(cpred, 1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile(cpred, 99, temp_data_matrix, temp_median)
+```
+
+
+### Stratify by delta group
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# compute participant-level median delta
+delta_by_id <- temp_lags_long %>%
+  group_by(mstudyid) %>%
+  summarise(median_delta = median(temp_metric, na.rm = TRUE), .groups = "drop") 
+
+# identify the median delta across sample
+all_sample_med_delta <- median(delta_by_id$median_delta)
+
+# pull the study ids with higher than the median delta_wbgt
+high_delta_ids <- delta_by_id %>%
+  mutate(high_delta = ifelse(median_delta > all_sample_med_delta, 1, 0)) %>%
+  filter(high_delta == 1) %>%
+  pull(mstudyid)
+```
+
+
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+## Create Daily Lag Frame:
+max_gestation_days <- 259
+pre_conception_days <- 30
+
+crisis_term <- crisis_simple %>% 
+  filter(gestage_days >= max_gestation_days) # ~37 weeks
+
+# Process temp data
+temp_data_clean <- process_temperature_data(era5_data = era5, metric = "max_wbgt")
+
+temp_lags_long <- create_conception_aligned_lags(crisis_term, temp_data_clean)
+
+# Pivot to wide format
+temperature_lags_wide <- temp_lags_long %>%
+  select(mstudyid, date_conception, day_relative, temp_metric) %>%
+  pivot_wider(
+    names_from = day_relative,
+    values_from = temp_metric,
+    names_prefix = "day_"
+  ) %>%
+  left_join(crisis_term %>% select(mstudyid, sum_nds_category, neg_fin_groups, neg_rel_groups, neg_home_groups, age, bmi, wealthindex, pregchn, season_delivery), by = "mstudyid") %>%
+  filter(!is.na(day_0))
+
+
+# filter to ids with higher than median cooling (delta)
+temperature_lags_wide_high_delta <- temperature_lags_wide %>% filter(mstudyid %in% high_delta_ids)
+
+# filter to ids with lower than median cooling (delta)
+temperature_lags_wide_low_delta <- temperature_lags_wide %>% filter(!mstudyid %in% high_delta_ids)
+
+# create matrix for high cooling
+temp_data_matrix_high_delta <- temperature_lags_wide_high_delta %>%
+  select(starts_with("day_")) %>%
+  as.matrix()
+
+# create matrix for low cooling
+temp_data_matrix_low_delta <- temperature_lags_wide_low_delta %>%
+  select(starts_with("day_")) %>%
+  as.matrix()
+```
+
+
+#### Low delta 
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix_low_delta, lag = c(0, ncol(temp_data_matrix_low_delta) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+# ordered logistic regression model
+model_polr <- polr(
+  formula = sum_nds_category ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data = temperature_lags_wide_low_delta,
+  method = "logistic" 
+)
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix_low_delta)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model_polr, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on Log Odds of \nHigher Stress Category Relative to Median \nMax Temperature (",temp_median, "°C) for Low Delta Participants"), 
+  xlab = "Max Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change in \nLog Odds", cex.main = 0.8)
+)
+```
+
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile(cpred, 1, temp_data_matrix_low_delta, temp_median)
+plot_lag_effect_for_percentile(cpred, 25, temp_data_matrix_low_delta, temp_median)
+plot_lag_effect_for_percentile(cpred, 75, temp_data_matrix_low_delta, temp_median)
+plot_lag_effect_for_percentile(cpred, 99, temp_data_matrix_low_delta, temp_median)
+```
+
+
+#### High delta 
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix_high_delta, lag = c(0, ncol(temp_data_matrix_high_delta) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+# ordered logistic regression model
+model_polr <- polr(
+  formula = sum_nds_category ~ cb + age + bmi + wealthindex + season_delivery + pregchn,
+  data = temperature_lags_wide_high_delta,
+  method = "logistic" 
+)
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix_high_delta)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model_polr, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on Log Odds of \nHigher Stress Category Relative to Median \nMax Temperature (",temp_median, "°C) for High Delta Participants"), 
+  xlab = "Max Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change in \nLog Odds", cex.main = 0.8)
+)
+```
+
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile(cpred, 1, temp_data_matrix_high_delta, temp_median)
+plot_lag_effect_for_percentile(cpred, 25, temp_data_matrix_high_delta, temp_median)
+plot_lag_effect_for_percentile(cpred, 75, temp_data_matrix_high_delta, temp_median)
+plot_lag_effect_for_percentile(cpred, 99, temp_data_matrix_high_delta, temp_median)
+```
+
+
+
+
+
+
+
+## PSS
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# LOAD THE PSS DATA
+pss_simple <- pss_recode %>%
+  
+  # select variables of interest 
+  select(mstudyid, survey_datetime, PSS4, datdeliv:survey_pre_post_birth, gestage_days, married, wealthindex, age, medlev, fan, pregchn, date_conception, bmi) %>% 
+  
+  # Extract the date part of survey_datetime 
+  mutate(survey_date = as.Date(survey_datetime)) %>%  
+  
+  # Extract the date part of survey_datetime 
+  mutate(survey_pre_post_birth = fct_relevel(survey_pre_post_birth, "pre_delivery", "post_delivery")) %>%
+  
+  #focus on surveys before pregnancy 
+  filter(survey_pre_post_birth == "pre_delivery") %>%
+  filter(term_at_survey != "second_trimester") %>%
+  
+  # focus on live births
+  filter(pregnancy_result == "live_birth") %>%
+  
+  # add season delivery
+  mutate(month_delivery = lubridate::month(datdeliv),
+         season_delivery = case_when(month_delivery %in% c(4,5,6,7,8,9,10) ~ "wet", 
+                                     month_delivery %in% c(1,2,3,11,12) ~"dry",
+                                     TRUE ~ NA))
+```
+
+### Max WBGT
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+## Create Daily Lag Frame:
+max_gestation_days <- 259
+pre_conception_days <- 30
+
+pss_term <- pss_simple %>% 
+  filter(gestage_days >= max_gestation_days) %>% # ~37 weeks
+  arrange(mstudyid, survey_datetime) %>%
+  group_by(mstudyid) %>%
+  slice(1) %>%  # keep the first survey only
+  ungroup() 
+
+
+# Function to process temperature data for the selected metric
+process_temperature_data <- function(era5_data, metric) {
+  era5_data %>%
+    select(community, date, !!sym(metric)) %>%
+    rename(temp_metric = !!sym(metric)) %>%
+    distinct()
+}
+
+# Process temp data
+temp_data_clean <- process_temperature_data(era5_data = era5, metric = "max_wbgt")
+
+
+
+# Generate lags relative to conception
+create_conception_aligned_lags <- function(df, temp_df) {
+  df %>%
+    select(mstudyid, vname, date_conception) %>%
+    rowwise() %>%
+    mutate(day_relative = list(-pre_conception_days:max_gestation_days),
+           date = list(date_conception + day_relative)) %>%
+    unnest(c(day_relative, date)) %>%
+    left_join(temp_df, by = c("vname" = "community", "date" = "date"))  # join temp
+}
+
+
+temp_lags_long <- create_conception_aligned_lags(pss_term, temp_data_clean)
+
+# Step 4: Pivot to wide format (like DLNM expects)
+temperature_lags_wide <- temp_lags_long %>%
+  select(mstudyid, date_conception, day_relative, temp_metric) %>%
+  pivot_wider(
+    names_from = day_relative,
+    values_from = temp_metric,
+    names_prefix = "day_"
+  ) %>%
+  left_join(pss_term %>% select(mstudyid, PSS4, age, bmi, wealthindex, season_delivery), by = "mstudyid") %>%
+  filter(!is.na(day_0))
+
+temp_data_matrix <- temperature_lags_wide %>%
+  select(starts_with("day_")) %>%
+  as.matrix()
+
+
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+
+
+## FIT MODEL
+model = glm(formula = PSS4 ~ cb + bmi + age + wealthindex + season_delivery, data = temperature_lags_wide, family = "gaussian") # stress scores continuous and normally dist, so gaussian family appropriate
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+pss_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on PSS Relative to \nMedian Max Temperature (", pss_temp_median, "\u00B0 C)"), 
+  xlab = "Max Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change \nin PSS", cex.main = 0.8)
+)
+
+
+
+
+
+plot_lag_effect_for_percentile_pss <- function(cpred, percentile, temp_data_matrix, temp_median,
+                                           xlab = "Days Relative to Conception (0 = 30 Days Before)",
+                                           ylab = "Change in PSS") {
+  
+  # Get temperature at desired percentile
+  temp_value <- round(quantile(as.vector(temp_data_matrix), percentile / 100), 1)
+  
+  # Extract effect estimates and CI for that temperature
+  matfit <- cpred$matfit[rownames(cpred$matfit) == temp_value, ]
+  matlow <- cpred$matlow[rownames(cpred$matlow) == temp_value, ]
+  mathigh <- cpred$mathigh[rownames(cpred$mathigh) == temp_value, ]
+  
+  # Clean lag names
+  names(matfit) <- names(matlow) <- names(mathigh) <- sub("lag", "", names(matfit))
+  
+  # Create plot
+  plot(
+    x = as.numeric(names(matfit)),
+    y = matfit,
+    type = "l",
+    lwd = 2,
+    ylim = c(min(matlow), max(mathigh)),
+    xlab = xlab,
+    ylab = ylab,
+    main = paste0("Effect of ", temp_value, "\u00B0C (", percentile, "th Percentile) \nvs Median (", temp_median, "\u00B0C)")
+  )
+  
+  # Add shaded confidence interval
+  polygon(
+    x = c(as.numeric(names(mathigh)), rev(as.numeric(names(matlow)))),
+    y = c(mathigh, rev(matlow)),
+    col = rgb(0, 0, 0, alpha = 0.2),
+    border = NA
+  )
+  
+  abline(h = 0, lty = 2)
+  
+  # Return data frame if needed
+  return(invisible(data.frame(
+    lag = as.numeric(names(matfit)),
+    effect = matfit,
+    ci_low = matlow,
+    ci_high = mathigh,
+    temp_value = temp_value,
+    percentile = percentile
+  )))
+}
+
+
+
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile_pss(cpred, 1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_pss(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_pss(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_pss(cpred, 99, temp_data_matrix, temp_median)
+```
+
+
+### Mean WBGT 
+
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+## Create Daily Lag Frame:
+max_gestation_days <- 259
+pre_conception_days <- 30
+
+pss_term <- pss_simple %>% 
+  filter(gestage_days >= max_gestation_days) %>% # ~37 weeks
+  arrange(mstudyid, survey_datetime) %>%
+  group_by(mstudyid) %>%
+  slice(1) %>%  # keep the first survey only
+  ungroup() 
+
+
+# Function to process temperature data for the selected metric
+process_temperature_data <- function(era5_data, metric) {
+  era5_data %>%
+    select(community, date, !!sym(metric)) %>%
+    rename(temp_metric = !!sym(metric)) %>%
+    distinct()
+}
+
+# Process temp data
+temp_data_clean <- process_temperature_data(era5_data = era5, metric = "mean_wbgt")
+
+
+
+# Generate lags relative to conception
+create_conception_aligned_lags <- function(df, temp_df) {
+  df %>%
+    select(mstudyid, vname, date_conception) %>%
+    rowwise() %>%
+    mutate(day_relative = list(-pre_conception_days:max_gestation_days),
+           date = list(date_conception + day_relative)) %>%
+    unnest(c(day_relative, date)) %>%
+    left_join(temp_df, by = c("vname" = "community", "date" = "date"))  # join temp
+}
+
+
+temp_lags_long <- create_conception_aligned_lags(pss_term, temp_data_clean)
+
+# Step 4: Pivot to wide format (like DLNM expects)
+temperature_lags_wide <- temp_lags_long %>%
+  select(mstudyid, date_conception, day_relative, temp_metric) %>%
+  pivot_wider(
+    names_from = day_relative,
+    values_from = temp_metric,
+    names_prefix = "day_"
+  ) %>%
+  left_join(pss_term %>% select(mstudyid, PSS4, age, bmi, wealthindex, season_delivery), by = "mstudyid") %>%
+  filter(!is.na(day_0))
+
+temp_data_matrix <- temperature_lags_wide %>%
+  select(starts_with("day_")) %>%
+  as.matrix()
+
+
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+
+
+## FIT MODEL
+model = glm(formula = PSS4 ~ cb + bmi + age + wealthindex + season_delivery, data = temperature_lags_wide, family = "gaussian") # stress scores continuous and normally dist, so gaussian family appropriate
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+pss_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on PSS Relative to \nMedian Mean Temperature (", pss_temp_median, "\u00B0 C)"), 
+  xlab = "Mean Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change \nin PSS", cex.main = 0.8)
+)
+
+
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile_pss(cpred, 1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_pss(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_pss(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_pss(cpred, 99, temp_data_matrix, temp_median)
+```
+
+
+
+
+### Min WBGT 
+
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+## Create Daily Lag Frame:
+max_gestation_days <- 259
+pre_conception_days <- 30
+
+pss_term <- pss_simple %>% 
+  filter(gestage_days >= max_gestation_days) %>% # ~37 weeks
+  arrange(mstudyid, survey_datetime) %>%
+  group_by(mstudyid) %>%
+  slice(1) %>%  # keep the first survey only
+  ungroup() 
+
+
+# Function to process temperature data for the selected metric
+process_temperature_data <- function(era5_data, metric) {
+  era5_data %>%
+    select(community, date, !!sym(metric)) %>%
+    rename(temp_metric = !!sym(metric)) %>%
+    distinct()
+}
+
+# Process temp data
+temp_data_clean <- process_temperature_data(era5_data = era5, metric = "min_wbgt")
+
+
+
+# Generate lags relative to conception
+create_conception_aligned_lags <- function(df, temp_df) {
+  df %>%
+    select(mstudyid, vname, date_conception) %>%
+    rowwise() %>%
+    mutate(day_relative = list(-pre_conception_days:max_gestation_days),
+           date = list(date_conception + day_relative)) %>%
+    unnest(c(day_relative, date)) %>%
+    left_join(temp_df, by = c("vname" = "community", "date" = "date"))  # join temp
+}
+
+
+temp_lags_long <- create_conception_aligned_lags(pss_term, temp_data_clean)
+
+# Step 4: Pivot to wide format (like DLNM expects)
+temperature_lags_wide <- temp_lags_long %>%
+  select(mstudyid, date_conception, day_relative, temp_metric) %>%
+  pivot_wider(
+    names_from = day_relative,
+    values_from = temp_metric,
+    names_prefix = "day_"
+  ) %>%
+  left_join(pss_term %>% select(mstudyid, PSS4, age, bmi, wealthindex, season_delivery), by = "mstudyid") %>%
+  filter(!is.na(day_0))
+
+temp_data_matrix <- temperature_lags_wide %>%
+  select(starts_with("day_")) %>%
+  as.matrix()
+
+
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "bs", df = 4, degree = 3) # smooth cubic polynomial (degree = 3) between the boundary knots (no internal knots)
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+
+
+## FIT MODEL
+model = glm(formula = PSS4 ~ cb + bmi + age + wealthindex + season_delivery, data = temperature_lags_wide, family = "gaussian") # stress scores continuous and normally dist, so gaussian family appropriate
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+pss_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# plot contour map of 3d plot
+plot(
+  cpred, 
+  "contour", 
+  main = paste0("Effects of Temperature and Lag on PSS Relative to \nMedian Min Temperature (", pss_temp_median, "\u00B0 C)"), 
+  xlab = "Min Temperature (°C)", 
+  ylab = "Days Relative to Conception (0 = 30 Days Before)", 
+  key.title = title(main = "Change \nin PSS", cex.main = 0.8)
+)
+
+
+# Plot for 1st, 25th, 75th, and 99th percentiles
+plot_lag_effect_for_percentile_pss(cpred, 1, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_pss(cpred, 25, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_pss(cpred, 75, temp_data_matrix, temp_median)
+plot_lag_effect_for_percentile_pss(cpred, 99, temp_data_matrix, temp_median)
+```
+
+
+
+
+
+```{r, include=FALSE, echo=FALSE}
+## CODE GRAVEYARD
+
+## PLOT OF 99TH PERCENTILE NDS ----
+# Examine lag effect at top percentile 
+temp_top_pct = round(quantile(as.vector(temp_data_matrix), 0.99), 1) # third quartile of temperature
+temp_top_pct = as.numeric(temp_top_pct)
+crysis_temp_top_pct = temp_top_pct
+
+
+## Customized plot of effect at top percentile 
+plot_var = temp_top_pct
+plot_var_matfit = cpred$matfit[rownames(cpred$matfit) == plot_var, ]
+names(plot_var_matfit) = sub("lag", "", names(plot_var_matfit))
+plot_var_matlow = cpred$matlow[rownames(cpred$matlow) == plot_var, ]
+names(plot_var_matlow) = sub("lag", "", names(plot_var_matlow))
+plot_var_mathigh = cpred$mathigh[rownames(cpred$mathigh) == plot_var, ]
+names(plot_var_mathigh) = sub("lag", "", names(plot_var_mathigh))
+
+plot(
+  x = names(plot_var_matfit),
+  y = plot_var_matfit,
+  xlab = "Days Relative to Conception (0 = 30 Days Before)", 
+  ylab = "Change in Log Odds of Higher Stress Category",
+  main = paste0("Compared to the Median (", temp_median, "\u00B0 C), the Effect of Temperature \nat the 99th Percentile (", temp_top_pct,"\u00B0 C) is Signficant for Lags 134-247"),
+  type = "l", 
+  lwd = 2, 
+  ylim = c(min(plot_var_matlow), max(plot_var_mathigh))
+)
+
+# Add shaded confidence intervals
+polygon(
+  x = c(names(plot_var_mathigh), rev(names(plot_var_matlow))),
+  y = c(plot_var_mathigh, rev(plot_var_matlow)),
+  col = rgb(0, 0, 0, alpha = 0.2), 
+  border = NA
+)
+
+# Add horizontal line at 0
+abline(h = 0, lty = 2)
+
+### SAVE CRYSIS RESULTS FOR PLOTTING  
+
+# Create a data frame for plotting
+crysis_plot_data <- data.frame(
+  lag = as.numeric(names(plot_var_matfit)), 
+  effect = plot_var_matfit, 
+  ci_low = plot_var_matlow, 
+  ci_high = plot_var_mathigh
+)
+```
+

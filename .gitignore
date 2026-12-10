@@ -1,0 +1,15 @@
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+
+*.html
+*.jpg
+*.jpeg
+*.docx
+*.rtf
+*.pdf
+*.png
+*.zip
+
+data/~$*

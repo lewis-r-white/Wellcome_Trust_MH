@@ -1,0 +1,2107 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+
+```{r}
+library(tidyverse)
+library(readr)
+library(dplyr)
+library(here)
+
+df_stress <- read_csv(here("data", "Mother_Stress_Form.csv"))
+```
+
+
+```{r}
+df_stress %>%
+  group_by(mstudyid_msf) %>%
+  count(mstudyid_msf)
+```
+
+```{r}
+df_stress %>%
+  count(redcap_event_name)
+```
+
+```{r}
+df_stress <- df_stress %>%
+  mutate(visitdate_msf_v2=as.Date(visitdate_msf, format = "%m/%d/%Y")) 
+```
+
+```{r - check dates for enrollment}
+df_stress_1 <- df_stress %>%
+          filter(redcap_event_name=="enrollment_arm_1")
+                 
+min(df_stress_1$visitdate_msf_v2)
+max(df_stress_1$visitdate_msf_v2)
+
+```
+
+```{r - check dates for year 1}
+df_stress_2 <- df_stress %>%
+          filter(redcap_event_name=="month_12__year_1_arm_1")
+                 
+min(df_stress_2$visitdate_msf_v2,na.rm=TRUE)
+max(df_stress_2$visitdate_msf_v2, na.rm=TRUE)
+
+```
+
+```{r - renanme redcap events}
+df_stress<-df_stress%>%
+    mutate(
+    year = recode(
+    redcap_event_name,
+      "enrollment_arm_1" = 2018,
+      "month_12__year_1_arm_1" = 2019,
+      "month_24__year_2_arm_1" = 2020,
+      "month_36__year_3_arm_1" = 2021,
+      "month_48__year_4_arm_1" = 2022,
+      "month_60__year_5_arm_1" = 2023
+    ))
+```
+
+
+```{r - PSS}
+df_stress<- df_stress %>%
+  mutate(
+    pss_q1 = recode(
+      i1_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 2,
+      "4" = 3,
+      "5" = 4
+    )) %>%
+    mutate(
+    pss_q4 = recode(
+      i4_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 2,
+      "4" = 3,
+      "5" = 4
+    )) %>%
+    mutate(
+    pss_q2 = recode(
+      i2_msf,
+      "1" = 4,
+      "2" = 3,
+      "3" = 2,
+      "4" = 1,
+      "5" = 0
+    )) %>%
+    mutate(
+    pss_q3 = recode(
+      i3_msf,
+      "1" = 4,
+      "2" = 3,
+      "3" = 2,
+      "4" = 1,
+      "5" = 0
+    )) %>%
+  mutate(
+   pss_score <- pss_q1+pss_q2+pss_q3+pss_q4
+  )
+
+df_stress$pss_score <- df_stress$`pss_score <- pss_q1 + pss_q2 + pss_q3 + pss_q4`
+```
+
+```{r - EDPS}
+df_stress<- df_stress %>%
+  mutate(
+    epds_q1 = recode(
+      c1_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 2,
+      "4" = 3
+    )) %>%
+  mutate(epds_q2 = recode(
+      c2_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 2,
+      "4" = 3
+    )) %>%
+  mutate(epds_q3 = recode(
+      c3_msf,
+      "1" = 3,
+      "2" = 2,
+      "3" = 1,
+      "4" = 0
+    )) %>%
+  mutate(epds_q4 = recode(
+      c4_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 2,
+      "4" = 3
+    )) %>%
+  mutate(epds_q5 = recode(
+      c5_msf,
+      "1" = 3,
+      "2" = 2 ,
+      "3" = 1,
+      "4" = 0
+    )) %>%
+  mutate(epds_q6 = recode(
+      c6_msf,
+      "1" = 3,
+      "2" = 2,
+      "3" = 1,
+      "4" = 0
+    )) %>%
+  mutate(epds_q7 = recode(
+      c7_msf,
+      "1" = 3,
+      "2" = 2,
+      "3" = 1,
+      "4" = 0
+    )) %>%
+  mutate(epds_q8 = recode(
+      c8_msf,
+      "1" = 3,
+      "2" = 2,
+      "3" = 1,
+      "4" = 0
+    )) %>%
+  mutate(epds_q9 = recode(
+      c9_msf,
+      "1" = 3,
+      "2" = 2,
+      "3" = 1,
+      "4" = 0
+    )) %>%
+  mutate(epds_q10 = recode(
+                    c10_msf,
+                     "1" = 3,
+                     "2" = 2,
+                     "3" = 1,
+                     "4" = 0
+                    
+    )) 
+```
+
+```{r}
+
+df_stress <- df_stress %>%
+ mutate(epds_score = rowSums(across(c(epds_q1, epds_q2, epds_q3,epds_q4,epds_q5,epds_q6,epds_q7,epds_q8,epds_q9,epds_q10)), na.rm = TRUE))
+ 
+```
+#score of 12 or 13 indicates likely suffering from depression
+```{r - PCL-C}
+
+df_stress<-df_stress %>%
+ mutate(pclc_score = rowSums(across(c(b1_msf, b2_msf, b3_msf,b4_msf,b5_msf,b6_msf,b7_msf,b8_msf,b9_msf,b10_msf,b11_msf,b12_msf,b13_msf, b14_msf,b15_msf,b16_msf,b17_msf)), na.rm = TRUE))
+
+```
+
+
+```{r - CRISYS-R - event happened}
+df_stress<- df_stress %>%
+  mutate(
+    crisys_a_q1 = recode(
+      e1a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q2 = recode(
+      e2a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q3 = recode(
+      e3a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q4 = recode(
+      e4a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q5 = recode(
+      e5a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q6 = recode(
+      e6a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q7 = recode(
+      e7a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q8 = recode(
+      e8a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q9 = recode(
+      e9a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q10 = recode(
+                    e10a_msf,
+                     "1" = 1,
+                     "2" = 0
+    )) %>%
+  mutate(
+    crisys_a_q11 = recode(
+      e11a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q12 = recode(
+      e12a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q13 = recode(
+      e13a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a2_q13 = recode(
+      e13_2a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+   mutate(crisys_a3_q13 = recode(
+      e13_3a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+   mutate(crisys_a4_q13 = recode(
+      e13_4a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q14 = recode(
+      e14a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q15 = recode(
+      e15a1a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a2_q15 = recode(
+      e15a2a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a3_q15 = recode(
+      e15a3a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a4_q15 = recode(
+      e15a1a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q16 = recode(
+      e16a1a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a2_q16 = recode(
+      e16a2a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q17 = recode(
+      e17a1a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a2_q17 = recode(
+      e17a2a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q18 = recode(
+      e18a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q19 = recode(
+      e19a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q20 = recode(
+                    e20a_msf,
+                     "1" = 1,
+                     "2" = 0
+    )) %>%
+mutate(
+    crisys_a_q21 = recode(
+      e21a1a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    crisys_a2_q21 = recode(
+      e21a2a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    crisys_a3_q21 = recode(
+      e21a3a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    crisys_a4_q21 = recode(
+      e21a4a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q22 = recode(
+      e22a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q23 = recode(
+      e23a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q24 = recode(
+      e24a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q25 = recode(
+      e25a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q26 = recode(
+      e26a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q27 = recode(
+      e27a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q28 = recode(
+      e28a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q29 = recode(
+      e29_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q30 = recode(
+                    e30a_msf,
+                     "1" = 1,
+                     "2" = 0
+    )) %>%
+  mutate(
+    crisys_a_q31 = recode(
+      e31a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q32 = recode(
+      e32a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q33 = recode(
+      e33a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q34 = recode(
+      e4a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q35 = recode(
+      e35a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q36 = recode(
+      e36a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q37 = recode(
+      e37a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q38 = recode(
+      e38a1a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a2_q38 = recode(
+      e38a2a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q39 = recode(
+      e39a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q40 = recode(
+                    e40a_msf,
+                     "1" = 1,
+                     "2" = 0
+    )) %>%
+  mutate(
+    crisys_a_q41 = recode(
+      e41a1a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    crisys_a2_q41 = recode(
+      e41a2a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q42 = recode(
+      e42a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q43 = recode(
+      e43a1a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a2_q43 = recode(
+      e43a2a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q44 = recode(
+      e44a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q45 = recode(
+      e45a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q46 = recode(
+      e46a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q47 = recode(
+      e47a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q48 = recode(
+      e48a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q49 = recode(
+      e49a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q50 = recode(
+                    e50a_msf,
+                     "1" = 1,
+                     "2" = 0
+    )) %>%
+  mutate(
+    crisys_a_q51 = recode(
+      e51a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q52 = recode(
+      e52a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q53 = recode(
+      e53a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q54 = recode(
+      e54a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q55 = recode(
+      e55a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q56 = recode(
+      e56a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q57 = recode(
+      e57a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q58 = recode(
+      e58a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q59 = recode(
+      e59a1a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a2_q59 = recode(
+      e59a2a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q60 = recode(
+                    e60a_msf,
+                     "1" = 1,
+                     "2" = 0
+    )) %>%
+  mutate(
+    crisys_a_q61 = recode(
+      e61a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q62 = recode(
+      e62a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q63 = recode(
+      e63a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_q64 = recode(
+      e64a_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(crisys_a_total = rowSums(select(., starts_with("crisys_a")), na.rm = TRUE))
+
+```
+
+
+```{r - CRISYS-R - positive impact}
+
+#Note I need to change each question to be like question 1 here 
+df_stress<- df_stress %>%
+  mutate(
+    crisys_pos_b_q1 = case_when(
+      crisys_a_q1 == 2 ~ 0,
+      e1b_msf == 2 ~ 1,
+      e1b_msf %in% c(1, 3) ~ 0,
+      TRUE ~ NA_real_
+    ))%>%
+  mutate(crisys_pos_b_q2 = recode(
+    e2b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q3 = recode(
+    e3b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q4 = recode(
+    e4b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q5 = recode(
+    e5b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q6 = recode(
+    e6b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q7 = recode(
+    e7b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q8 = recode(
+    e8b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q9 = recode(
+    e9b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q10 = recode(
+    e10b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(
+    crisys_pos_b_q11 = recode(
+      e11b_msf,
+      "1" = 1,
+      "2" = 0,
+      "3" = 0
+    )) %>%
+  mutate(crisys_pos_b_q12 = recode(
+    e12b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q13 = recode(
+    e13b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b2_q13 = recode(
+    e13_2b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b3_q13 = recode(
+    e13_3b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b4_q13 = recode(
+    e13_4b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q14 = recode(
+    e14b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q15 = recode(
+    e15a1b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b2_q15 = recode(
+    e15a2b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b3_q15 = recode(
+    e15a3b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b4_q15 = recode(
+    e15a1b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q16 = recode(
+    e16a1b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b2_q16 = recode(
+    e16a2b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q17 = recode(
+    e17a1b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b2_q17 = recode(
+    e17a2b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q18 = recode(
+    e18b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q19 = recode(
+    e19b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q20 = recode(
+    e20b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(
+    crisys_pos_b_q21 = recode(
+      e21a1b_msf,
+      "1" = 1,
+      "2" = 0,
+      "3" = 0
+    )) %>%
+  mutate(
+    crisys_pos_b2_q21 = recode(
+      e21a2b_msf,
+      "1" = 1,
+      "2" = 0,
+      "3" = 0
+    )) %>%
+  mutate(
+    crisys_pos_b3_q21 = recode(
+      e21a3b_msf,
+      "1" = 1,
+      "2" = 0,
+      "3" = 0
+    )) %>%
+  mutate(
+    crisys_pos_b4_q21 = recode(
+      e21a4b_msf,
+      "1" = 1,
+      "2" = 0,
+      "3" = 0
+    )) %>%
+  mutate(crisys_pos_b_q22 = recode(
+    e22b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q23 = recode(
+    e23b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q24 = recode(
+    e24b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q25 = recode(
+    e25b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q26 = recode(
+    e26b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q27 = recode(
+    e27b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q28 = recode(
+    e28b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q29 = recode(
+    e29_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q30 = recode(
+    e30b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(
+    crisys_pos_b_q31 = recode(
+      e31b_msf,
+      "1" = 1,
+      "2" = 0,
+      "3" = 0
+    )) %>%
+  mutate(crisys_pos_b_q32 = recode(
+    e32b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q33 = recode(
+    e33b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q34 = recode(
+    e4b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q35 = recode(
+    e35b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q36 = recode(
+    e36b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q37 = recode(
+    e37b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q38 = recode(
+    e38a1b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b2_q38 = recode(
+    e38a2b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q39 = recode(
+    e39b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q40 = recode(
+    e40b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(
+    crisys_pos_b_q41 = recode(
+      e41a1b_msf,
+      "1" = 1,
+      "2" = 0,
+      "3" = 0
+    )) %>%
+  mutate(
+    crisys_pos_b2_q41 = recode(
+      e41a2b_msf,
+      "1" = 1,
+      "2" = 0,
+      "3" = 0
+    )) %>%
+  mutate(crisys_pos_b_q42 = recode(
+    e42b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q43 = recode(
+    e43a1b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b2_q43 = recode(
+    e43a2b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q44 = recode(
+    e44b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q45 = recode(
+    e45b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q46 = recode(
+    e46b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q47 = recode(
+    e47b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q48 = recode(
+    e48b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q49 = recode(
+    e49b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q50 = recode(
+    e50b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(
+    crisys_pos_b_q51 = recode(
+      e51b_msf,
+      "1" = 1,
+      "2" = 0,
+      "3" = 0
+    )) %>%
+  mutate(crisys_pos_b_q52 = recode(
+    e52b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q53 = recode(
+    e53b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q54 = recode(
+    e54b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q55 = recode(
+    e55b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q56 = recode(
+    e56b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q57 = recode(
+    e57b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q58 = recode(
+    e58b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q59 = recode(
+    e59a1b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_pos2_q59 = recode(
+    e59a2b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q60 = recode(
+    e60b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(
+    crisys_pos_b_q61 = recode(
+      e61b_msf,
+      "1" = 1,
+      "2" = 0,
+      "3" = 0
+    )) %>%
+  mutate(crisys_pos_b_q62 = recode(
+    e62b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q63 = recode(
+    e63b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_q64 = recode(
+    e64b_msf,
+    "1" = 1,
+    "2" = 0,
+    "3" = 0
+  )) %>%
+  mutate(crisys_pos_b_total = rowSums(select(., starts_with("crisys_pos_b")), na.rm = TRUE))
+
+```
+
+
+```{r - CRISYS-R - negative impact}
+  
+  df_stress<- df_stress %>%
+  mutate(
+    crisys_neg_b_q1 = recode(
+      e1b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q2 = recode(
+      e2b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q3 = recode(
+      e3b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q4 = recode(
+      e4b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q5 = recode(
+      e5b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q6 = recode(
+      e6b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q7 = recode(
+      e7b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q8 = recode(
+      e8b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q9 = recode(
+      e9b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q10 = recode(
+                    e10b_msf,
+                     "1" = 0,
+                     "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(
+    crisys_neg_b_q11 = recode(
+      e11b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q12 = recode(
+      e12b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q13 = recode(
+      e13b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b2_q13 = recode(
+      e13_2b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+   mutate(crisys_neg_b3_q13 = recode(
+      e13_3b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+   mutate(crisys_neg_b4_q13 = recode(
+      e13_4b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q14 = recode(
+      e14b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q15 = recode(
+      e15a1b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b2_q15 = recode(
+      e15a2b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b3_q15 = recode(
+      e15a3b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b4_q15 = recode(
+      e15a1b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q16 = recode(
+      e16a1b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b2_q16 = recode(
+      e16a2b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q17 = recode(
+      e17a1b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b2_q17 = recode(
+      e17a2b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q18 = recode(
+      e18b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q19 = recode(
+      e19b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q20 = recode(
+                    e20b_msf,
+                     "1" = 0,
+                     "2" = 1,
+      "3" = 0
+    )) %>%
+mutate(
+    crisys_neg_b_q21 = recode(
+      e21a1b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(
+    crisys_neg_b2_q21 = recode(
+      e21a2b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(
+    crisys_neg_b3_q21 = recode(
+      e21a3b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(
+    crisys_neg_b4_q21 = recode(
+      e21a4b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q22 = recode(
+      e22b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q23 = recode(
+      e23b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q24 = recode(
+      e24b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q25 = recode(
+      e25b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q26 = recode(
+      e26b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q27 = recode(
+      e27b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q28 = recode(
+      e28b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q29 = recode(
+      e29_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q30 = recode(
+                    e30b_msf,
+                     "1" = 0,
+                     "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(
+    crisys_neg_b_q31 = recode(
+      e31b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q32 = recode(
+      e32b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q33 = recode(
+      e33b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q34 = recode(
+      e4b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q35 = recode(
+      e35b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q36 = recode(
+      e36b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q37 = recode(
+      e37b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q38 = recode(
+      e38a1b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b2_q38 = recode(
+      e38a2b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q39 = recode(
+      e39b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q40 = recode(
+                    e40b_msf,
+                     "1" = 0,
+                     "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(
+    crisys_neg_b_q41 = recode(
+      e41a1b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(
+    crisys_neg_b2_q41 = recode(
+      e41a2b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q42 = recode(
+      e42b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q43 = recode(
+      e43a1b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b2_q43 = recode(
+      e43a2b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q44 = recode(
+      e44b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q45 = recode(
+      e45b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q46 = recode(
+      e46b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q47 = recode(
+      e47b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q48 = recode(
+      e48b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q49 = recode(
+      e49b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q50 = recode(
+                    e50b_msf,
+                     "1" = 0,
+                     "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(
+    crisys_neg_b_q51 = recode(
+      e51b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q52 = recode(
+      e52b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q53 = recode(
+      e53b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q54 = recode(
+      e54b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q55 = recode(
+      e55b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q56 = recode(
+      e56b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q57 = recode(
+      e57b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q58 = recode(
+      e58b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q59 = recode(
+      e59a1b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_pos2_q59 = recode(
+      e59a2b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q60 = recode(
+                    e60b_msf,
+                     "1" = 0,
+                     "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(
+    crisys_neg_b_q61 = recode(
+      e61b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q62 = recode(
+      e62b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q63 = recode(
+      e63b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_q64 = recode(
+      e64b_msf,
+      "1" = 0,
+      "2" = 1,
+      "3" = 0
+    )) %>%
+  mutate(crisys_neg_b_total = rowSums(select(., starts_with("crisys_neg_b")), na.rm = TRUE))
+
+```
+
+```{r - create net impact for CRISYS}
+df_stress<-df_stress %>% 
+  mutate(crisys_net_b_total=crisys_pos_b_total-crisys_neg_b_total) 
+```
+
+
+```{r - LSC-R}
+df_stress<- df_stress %>%
+  mutate(
+    lscr_a_q1 = recode(
+      disaster_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(lscr_a_q2 = recode(
+      onjob_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    lscr_a_q3 = recode(
+      onjob1_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(lscr_a_q4 = recode(
+      jail_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    lscr_a_q5 = recode(
+      jail2_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(lscr_a_q6 = recode(
+      divorced_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    lscr_a_q7 = recode(
+      moneyprob_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(lscr_a_q8 = recode(
+      pyhmen_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    lscr_a_q9 = recode(
+      emoabuse_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(lscr_a_q10 = recode(
+      phyneg_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    lscr_a_q11 = recode(
+      miscarriage_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(lscr_a_q12 = recode(
+      childsep_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    lscr_a_q13 = recode(
+      mentdef_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(lscr_a_q14 = recode(
+      menthad_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    lscr_a_q15 = recode(
+      diesud_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(lscr_a_q16 = recode(
+      diesud1_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    lscr_a_q17 = recode(
+      robmug_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(lscr_a_q18 = recode(
+      robmug1_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    lscr_a_q19 = recode(
+      phyattack_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(lscr_a_q20 = recode(
+      harassed_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    lscr_a_q21 = recode(
+      sexway_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(lscr_a_q22 = recode(
+      sex_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(
+    lscr_a_q23 = recode(
+      events_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(lscr_a_q24 = recode(
+      events1_msf,
+      "1" = 1,
+      "2" = 0
+    )) %>%
+  mutate(lscr_a_total = rowSums(select(., starts_with("lscr_a")), na.rm = TRUE))
+```
+
+```{r - creating the threshold variables}
+df_stress<-df_stress %>%
+    mutate(epds_threshold <- ifelse(epds_score>=12,1,0), pss_mod_threshold <- ifelse(pss_score>=5,1,0), pss_high_threshold <- ifelse(pss_score>=9,1,0),pclc_mod_threshold<-ifelse(pclc_score>=30,1,0), lscr_threshold <- ifelse(lscr_a_total>=5,1,0))
+
+df_stress$epds_threshold <- df_stress$`epds_threshold <- ifelse(epds_score >= 12, 1, 0)`
+df_stress$pss_mod_threshold <- df_stress$`pss_mod_threshold <- ifelse(pss_score >= 5, 1, 0)`
+df_stress$pss_high_threshold <- df_stress$`pss_high_threshold <- ifelse(pss_score >= 9, 1, 0)`
+df_stress$pclc_mod_threshold<-df_stress$`pclc_mod_threshold <- ifelse(pclc_score >= 30, 1, 0)`
+df_stress$lscr_high_threshold<-df_stress$`lscr_threshold <- ifelse(lscr_a_total >= 5, 1, 0)`
+```
+
+
+
+#looking at specific violence events 
+
+```{r}
+library(pastecs)
+hist(df_stress$lscr_a_q20) #harassed
+hist(df_stress$lscr_a_q22) #forced sex 
+hist(df_stress$lscr_a_q21) #forced sexual touching
+
+df_stress %>%
+  summarize(harrased_count = sum(lscr_a_q20, na.rm = TRUE),sex_count=sum(lscr_a_q22, na.rm=TRUE),sexway_count=sum(lscr_a_q21, na.rm=TRUE))
+```
+
+
+
+
+
+#Looking at thresholds over time 
+```{r - visit year vs threshold epds}
+df_stress_mean<- df_stress %>%
+  group_by(year) %>%
+  summarise(epds_mean = mean(epds_threshold, na.rm = TRUE),sd_score = sd(epds_score, na.rm = TRUE))
+
+ggplot(df_stress_mean, aes(x = year, y = epds_mean)) +
+  geom_line(color = "darkblue") +
+  geom_point() +
+   labs(
+    x = "Year",
+    y = "Percentage that have an EPDS Score over the threshold"
+  )+
+  theme_minimal()
+```
+
+```{r - visit year vs threshold lscr}
+df_stress_mean<- df_stress %>%
+  group_by(year) %>%
+  summarise(lscr_mean = mean(lscr_high_threshold, na.rm = TRUE))
+
+ggplot(df_stress_mean, aes(x = year, y = lscr_mean)) +
+  geom_line(color = "darkblue") +
+  geom_point() +
+   labs(
+    x = "Year",
+    y = "Percentage with LSC-R Score over the high threshold"
+  )+
+  theme_minimal()
+```
+
+```{r - visit year vs moderate stress threshold pss}
+df_stress_mean<- df_stress %>%
+  group_by(year) %>%
+  summarise(pss_mod = mean(pss_mod_threshold, na.rm = TRUE),pss_high =mean(pss_high_threshold,na.rm=TRUE))
+
+ggplot(df_stress_mean, aes(x = year)) +
+  geom_line(aes(y = pss_mod, color = "Moderate Threshold"), size = 1) +
+  geom_point(aes(y = pss_mod, color = "Moderate Threshold")) +
+  geom_line(aes(y = pss_high, color = "High Threshold"), size = 1) +
+  geom_point(aes(y = pss_high, color = "High Threshold")) +
+  labs(
+    x = "Year",
+    y = "Percentage above threshold",
+    title = "PSS Scores Above Threshold Over Time",
+    color = "Threshold Level"
+  ) +
+  theme_minimal() +
+  scale_color_manual(
+    values = c("Moderate Threshold" = "darkblue", "High Threshold" = "darkred"),
+    labels = c("Moderate Threshold (PSS Mod)", "High Threshold (PSS High)")
+  )
+
+```
+```{r - visit year vs threshold pclc}
+df_stress_mean<- df_stress %>%
+  group_by(year) %>%
+  summarise(pclc_mean = mean(pclc_mod_threshold, na.rm = TRUE))
+
+ggplot(df_stress_mean, aes(x = year, y = pclc_mean)) +
+  geom_line(color = "darkblue") +
+  geom_point() +
+   labs(title='PCLC threshold',
+    x = "Year",
+    y = "Percentage with moderate likelihood of PTSD threshold"
+  )+
+  theme_minimal()
+```
+# Violin Plots
+
+```{r}
+ggplot(df_stress, aes(x = as.factor(year), y = epds_score, fill = as.factor(year))) +
+  geom_violin(trim = TRUE, alpha = 0.7) +  # Violin plot
+  stat_summary(fun = "median", geom = "point", shape = 23, size = 3, fill = "white") +  # Median points
+  labs(
+    title = "Violin Plot EDPS",
+    x = "Year",
+    y = "EPDS Score"
+  ) +
+  geom_hline(yintercept = 30, linetype = "dashed", color = "darkred", size = 1) + 
+  geom_hline(yintercept = 12, linetype = "dashed", color = "wheat", size = 1) + # Horizontal line at 9 (Score of 9 or above indicates high stress )+
+  annotate("text", x =3, y = 29, label = "Max score", color = "darkorange", size = 4) + # Annotation
+  annotate("text", x = 3, y = 13, label = "Indicates depression over this score ", color = "darkred", size = 4) + # Annotation
+  theme_minimal()+
+  theme(legend.title = element_blank())+  # Remove legend title
+  annotate("text", x = 1.15, y = 8, label = "Median", size = 3, hjust = 0, color = "black")  # Add annotation
+
+```
+
+```{r}
+ggplot(df_stress, aes(x = as.factor(year), y = lscr_a_total, fill = as.factor(year))) +
+  geom_violin(trim = TRUE, alpha = 0.7) +  # Violin plot
+  stat_summary(fun = "median", geom = "point", shape = 23, size = 3, fill = "white") +  # Median points
+  labs(
+    title = "Violin Plot LSC-R",
+    x = "Year",
+    y = "LSCR Score"
+  ) +
+  geom_hline(yintercept = 24, linetype = "dashed", color = "darkred", size = 1) + 
+  geom_hline(yintercept = 5, linetype = "dashed", color = "darkorange", size = 1) + # Horizontal line at 9 (Score of 9 or above indicates high stress )+
+  annotate("text", x =3, y = 23, label = "Max score", color = "darkred", size = 4) + # Annotation
+  annotate("text", x = 3, y = 6, label = "Indicates high number of stressors over this score ", color = "darkorange", size = 4) + # Annotation
+  theme_minimal()+
+  theme(legend.title = element_blank())+  # Remove legend title
+  annotate("text", x = 1.15, y = 3, label = "Median", size = 3, hjust = 0, color = "black")  # Add annotation
+
+```
+
+```{r}
+ggplot(df_stress, aes(x = as.factor(year), y = crisys_a_total, fill = as.factor(year))) +
+  geom_violin(trim = TRUE, alpha = 0.7) +  # Violin plot
+  stat_summary(fun = "median", geom = "point", shape = 23, size = 3, fill = "white") +  # Median points
+  labs(
+    title = "Violin Plot CRISYS",
+    x = "Year",
+    y = "Total number of stressors from CRISYS-R"
+  ) +
+  geom_hline(yintercept = 7, linetype = "dashed", color = "darkred", size = 1) + 
+  geom_hline(yintercept = 3, linetype = "dashed", color = "darkorange", size = 1) + # Horizontal line at 9 (Score of 9 or above indicates high stress )+
+  annotate("text", x =3.5, y = 8, label = "High stress", color = "darkred", size = 4) + # Annotation
+  annotate("text", x = 3.5, y = 4, label = "Moderate stress", color = "darkorange", size = 4) + # Annotation
+  theme_minimal()+
+  theme(legend.title = element_blank())+  # Remove legend title
+  annotate("text", x = 1.15, y = 8, label = "Median", size = 3, hjust = 0, color = "black")  # Add annotation
+
+```
+# Positive events
+```{r}
+ggplot(df_stress, aes(x = as.factor(year), y = crisys_pos_b_total, fill = as.factor(year))) +
+  geom_violin(trim = TRUE, alpha = 0.7) +  # Violin plot
+  stat_summary(fun = "median", geom = "point", shape = 23, size = 3, fill = "white") +  # Median points
+  labs(
+    title = "Violin Plot CRISYS Positive Impact",
+    x = "Year",
+    y = "Total number of positive impact from CRISYS-R"
+  ) +
+  theme_minimal()+
+  theme(legend.title = element_blank())+  # Remove legend title
+  annotate("text", x = 1.15, y = 8, label = "Median", size = 3, hjust = 0, color = "black")  # Add annotation
+
+```
+# Negative events
+```{r}
+ggplot(df_stress, aes(x = as.factor(year), y = crisys_neg_b_total, fill = as.factor(year))) +
+  geom_violin(trim = TRUE, alpha = 0.7) +  # Violin plot
+  stat_summary(fun = "median", geom = "point", shape = 23, size = 3, fill = "white") +  # Median points
+  labs(
+    title = "Violin Plot CRISYS Negative Impact",
+    x = "Year",
+    y = "Total number of negative impact from CRISYS-R"
+  ) +
+  theme_minimal()+
+  theme(legend.title = element_blank())+  # Remove legend title
+  annotate("text", x = 1.15, y = 8, label = "Median", size = 3, hjust = 0, color = "black")  # Add annotation
+
+```
+# Net impact events
+```{r}
+ggplot(df_stress, aes(x = as.factor(year), y = crisys_net_b_total, fill = as.factor(year))) +
+  geom_violin(trim = TRUE, alpha = 0.7) +  # Violin plot
+  stat_summary(fun = "median", geom = "point", shape = 23, size = 3, fill = "white") +  # Median points
+  labs(
+    title = "Violin Plot CRISYS Net Impact",
+    x = "Year",
+    y = "Net (positive - negative) impact events from CRISYS-R"
+  ) +
+  theme_minimal()+
+  theme(legend.title = element_blank())+  # Remove legend title
+  annotate("text", x = 1.15, y = 8, label = "Median", size = 3, hjust = 0, color = "black")  # Add annotation
+
+```
+```{r}
+ggplot(df_stress, aes(x = as.factor(year), y = pss_score, fill = as.factor(year))) +
+  geom_violin(trim = TRUE, alpha = 0.7) +  # Violin plot
+  stat_summary(fun = "median", geom = "point", shape = 23, size = 3, fill = "white") +  # Median points
+  labs(
+    title = "Violin Plot PSS",
+    x = "Year",
+    y = "PSS Score"
+  ) +
+  geom_hline(yintercept = 16, linetype = "dashed", color = "darkred", size = 1) + 
+  geom_hline(yintercept = 5, linetype = "dashed", color = "wheat", size = 1) + # Horizontal line at 9 (Score of 9 or above indicates high stress )+
+  geom_hline(yintercept = 9, linetype = "dashed", color = "darkorange", size = 1) +
+  annotate("text", x = 5, y = 10, label = "High percieved stress", color = "darkorange", size = 4) + # Annotation
+  annotate("text", x = 5, y = 14, label = "Max PSS score", color = "darkred", size = 4) + # Annotation+ # Annotation
+  annotate("text", x = 3, y = 6, label = "Moderate percieved stress", color = "wheat", size = 4)+
+  theme_minimal()+
+  theme(legend.title = element_blank())+  # Remove legend title
+  annotate("text", x = 1.15, y = 8, label = "Median", size = 3, hjust = 0, color = "black")  # Add annotation
+
+```
+```{r}
+ggplot(df_stress, aes(x = as.factor(year), y = pclc_score, fill = as.factor(year))) +
+  geom_violin(trim = TRUE, alpha = 0.7) +  # Violin plot
+  stat_summary(fun = "median", geom = "point", shape = 23, size = 3, fill = "white") +  # Median points
+  labs(
+    title = "Violin Plot PCLC",
+    x = "Year",
+    y = "PCLC Score"
+  ) +
+  geom_hline(yintercept = 85, linetype = "dashed", color = "darkred", size = 1) + 
+  geom_hline(yintercept = 30, linetype = "dashed", color = "wheat", size = 1) + # Horizontal line at 9 (Score of 9 or above indicates high stress )+
+  geom_hline(yintercept = 50, linetype = "dashed", color = "darkorange", size = 1) +
+  annotate("text", x = 5, y = 53, label = "High liklihood of PTSD", color = "darkorange", size = 4) + # Annotation
+  annotate("text", x = 5, y = 81, label = "Max PLC-C score", color = "darkred", size = 4) + # Annotation+ # Annotation
+  annotate("text", x = 5, y = 34, label = "Moderate PTSD symptoms", color = "wheat", size = 4)+
+
+  theme_minimal()+
+  theme(legend.title = element_blank())+  # Remove legend title
+  annotate("text", x = 1.15, y = 8, label = "Median", size = 3, hjust = 0, color = "black")  # Add annotation
+
+```
+
+
+
+
+
+
+
+
+
+
+# OLD average plots 
+```{r - visit year vs pclc}
+df_stress_mean<- df_stress %>%
+  group_by(year) %>%
+  summarise(pclc_mean = mean(pclc_score, na.rm = TRUE),sd_score = sd(pclc_score, na.rm = TRUE))
+
+ggplot(df_stress_mean, aes(x = year, y = pclc_mean)) +
+  geom_line(color = "darkblue") +
+  geom_point() +
+  geom_ribbon(aes(ymin = pclc_mean - sd_score, ymax = pclc_mean + sd_score), 
+              fill = "lightblue", alpha = 0.2) +
+  labs(
+    title = "PCLC score over time",
+    x = "Year",
+    y = "PCLC Score"
+  )+
+  geom_hline(yintercept = 85, linetype = "dashed", color = "darkred", size = 1) + 
+  geom_hline(yintercept = 30, linetype = "dashed", color = "wheat", size = 1) + # Horizontal line at 9 (Score of 9 or above indicates high stress )+
+  geom_hline(yintercept = 50, linetype = "dashed", color = "darkorange", size = 1) +
+  annotate("text", x = 5, y = 53, label = "High liklihood of PTSD", color = "darkorange", size = 4) + # Annotation
+  annotate("text", x = 5, y = 81, label = "Max PLC-C score", color = "darkred", size = 4) + # Annotation+ # Annotation
+  annotate("text", x = 5, y = 34, label = "Moderate PTSD symptoms", color = "wheat", size = 4)+
+
+  theme_minimal()
+```
+
+```{r - visit year vs epds}
+df_stress_mean<- df_stress %>%
+  group_by(year) %>%
+  summarise(epds_mean = mean(epds_score, na.rm = TRUE),sd_score = sd(epds_score, na.rm = TRUE))
+
+ggplot(df_stress_mean, aes(x = year, y = epds_mean)) +
+  geom_line(color='darkblue')+
+  geom_ribbon(aes(ymin = epds_mean - sd_score, ymax = epds_mean + sd_score), 
+              fill = "lightblue", alpha = 0.2) +
+  labs(
+    x = "Year",
+    y = "EPDS Score"
+  )+
+  geom_hline(yintercept = 30, linetype = "dashed", color = "darkred", size = 1) + 
+  geom_hline(yintercept = 12, linetype = "dashed", color = "wheat", size = 1) + # Horizontal line at 9 (Score of 9 or above indicates high stress )+
+  annotate("text", x = 2019, y = 29, label = "Max score", color = "darkorange", size = 4) + # Annotation
+  annotate("text", x = 2019, y = 13, label = "Indicates depression over this score ", color = "darkred", size = 4) + # Annotation
+
+  theme_minimal()
+```
+```{r - visit year vs pss}
+df_stress_mean<- df_stress %>%
+  group_by(year) %>%
+  summarise(pss_mean = mean(pss_score, na.rm = TRUE),sd_score = sd(pss_score, na.rm = TRUE))
+
+ggplot(df_stress_mean, aes(x = year, y = pss_mean)) +
+  geom_line(color = "darkblue") +
+  geom_point() +
+  geom_ribbon(aes(ymin = pss_mean - sd_score, ymax = pss_mean + sd_score), 
+              fill = "lightblue", alpha = 0.2) +
+  labs(
+    title = "PSS score over time",
+    x = "Year",
+    y = "PSS Score"
+  )+
+  geom_hline(yintercept = 16, linetype = "dashed", color = "darkred", size = 1) + 
+  geom_hline(yintercept = 5, linetype = "dashed", color = "wheat", size = 1) + # Horizontal line at 9 (Score of 9 or above indicates high stress )+
+  geom_hline(yintercept = 9, linetype = "dashed", color = "darkorange", size = 1) +
+  annotate("text", x = 5, y = 10, label = "High percieved stress", color = "darkorange", size = 4) + # Annotation
+  annotate("text", x = 5, y = 14, label = "Max PSS score", color = "darkred", size = 4) + # Annotation+ # Annotation
+  annotate("text", x = 3, y = 6, label = "Moderate percieved stress", color = "wheat", size = 4)+
+
+  theme_minimal()
+```
+
+
+
+
+#steps I haven't taken yet 
+```{r - join stress with socio-economic data}
+df_stress<-semi_join(mothers_stress_form,baseline_economic_status_form, join_by(mstudyid_msf==mstudyid_bes))
+```
+
+```{r - join with exposure data}
+df_stress_exposure<-inner_join(df_stress,all_exposures,join_by(mstudyid_msf==mstudyid))
+```
+
+```{r - sample characteristics}
+#maternal age 
+
+#maternal trauma 
+
+#maternal pm2.5 exposure 
+
+#infant sex
+
+#maternal education 
+
+#maternal martial status 
+
+
+```
+
+```{r - scatter plot of stress on LSC-R vs. birthweight}
+
+```
+
+
+
+
+
+Add a new chunk by clicking the *Insert Chunk* button on the toolbar or by pressing *Cmd+Option+I*.
+
+When you save the notebook, an HTML file containing the code and output will be saved alongside it (click the *Preview* button or press *Cmd+Shift+K* to preview the HTML file). 
+
+The preview shows you a rendered HTML copy of the contents of the editor. Consequently, unlike *Knit*, *Preview* does not run any R code chunks. Instead, the output of the chunk when it was last run in the editor is displayed.
+

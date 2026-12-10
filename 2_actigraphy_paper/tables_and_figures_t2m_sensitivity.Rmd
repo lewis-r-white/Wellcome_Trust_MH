@@ -1,0 +1,2961 @@
+---
+title: "Stratified Results for Sleep and Heat with Delta (2m Air Temperature Sensitivity)"
+output: 
+  html_document:
+    toc: true
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## Load in the packages 
+library(here)
+library(tidyverse)
+library(stargazer)
+library(forcats) # For reordering factor levels
+library(lubridate)
+library(broom)
+library(gt)
+library(flexplot)
+library(rlang)
+library(patchwork)
+library(mgcv) # for GAMs
+library(gratia)
+library(lmtest)
+library(sandwich)
+
+library(lme4)
+library(lmerTest) # for p-values
+
+select <- dplyr::select
+```
+
+# Introduction
+
+This analysis explores how nighttime heat and overnight cooling affect three key sleep outcomes: total sleep time, sleep efficiency (sleep percent), and minutes awake during the night (wake time). All models adjust for participant age, socioeconomic status (SES), and body mass index (BMI).
+
+To improve interpretability, overnight cooling (delta) was centered at its sample mean in all models. This allows the estimated effects of delta to be interpreted relative to the average amount of cooling experienced across the sample.
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## Data Preparation ---- 
+
+# ACTIGRAPHY DATA ----
+source(here("data_cleaning", "clean_actigraphy_data.R")) #combines actigraphy data to one dataset with column indicating what study participant was in
+# actigraphy_simple_full is dataset of interest
+
+# show first rows of data of actigraphy_simple_full
+# head(actigraphy_simple_full)
+
+
+# WEATHER DATA ----
+
+# load in weather data for period of interest
+era5 <- read_csv(here("data", "GRAPHS-ERA5-CHIRPS", "GRAPHS-ERA5-Heatstress-Tw-1991missing.csv")) %>%
+  filter(date > as.Date("2013-01-01")) %>%
+  mutate(community = case_when(community == "AKORA/AT" ~ "AKORA",
+                               TRUE ~ community))
+
+T2MC_daily_max <- era5 %>%
+  dplyr::select(community, date, max_t2mC) %>%  # select relevant columns
+  filter(date > as.Date("2018-01-01"),
+         date < as.Date("2022-12-31"))
+
+T2MC_daily_min <- era5 %>%
+  dplyr::select(community, date, min_t2mC) %>%  # select relevant columns
+  filter(date > as.Date("2018-01-01"),
+         date < as.Date("2022-12-31"))# select relevant columns
+
+
+# COVARIATES ----
+
+graphs_covariates <- read_csv("/Users/lewiswhite/CHAP_columbia/Wellcome_Trust_MH/data/alldata_clean_for_bw_19May08.csv") %>%
+  select(mstudyid, 
+         pregchn, # total number of lifetime pregancies 
+         dob,
+         medlev,  # educational level of mother
+         married,
+         ses,
+         asset_index,
+         is_poor,
+         bmi) %>%
+  
+  mutate(married_bin = case_when(
+      married %in% c(1, 2) ~ "partnered",
+      married %in% c(3, 4, 5, 6) ~ "not_partnered",
+      TRUE ~ NA_character_
+    ),
+    married_bin = factor(married_bin)) %>%
+  
+  mutate(medlev_bin = case_when(
+      medlev == 1 ~ "None",
+      medlev == 2 ~ "Primary",
+      medlev %in% c(3, 4) ~ "≥ JHS",
+      TRUE ~ NA_character_
+    ),
+    medlev_bin = factor(medlev_bin)) 
+  
+  
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+
+
+actigraphy_with_temp <- actigraphy_simple_full %>%
+  rowwise() %>%  # Process each row individually
+  
+  # Calculate average temperatures (daily min and max) over study period
+  mutate(
+    avg_max_temp = T2MC_daily_max %>%
+      filter(
+        community == community,  # Match the community
+        date >= Start.Date & date <= End.Date  # Filter by date range
+      ) %>%
+      summarise(mean_temp = mean(max_t2mC, na.rm = TRUE)) %>%  # Calculate mean temperature between the start date and end date (for just one night study, this would be a two day average)
+      pull(mean_temp)  # Extract the mean value
+  ) %>% 
+  mutate(
+    avg_min_temp = T2MC_daily_min %>%
+      filter(
+        community == community,  # Match the community
+        date >= Start.Date & date <= End.Date  # Filter by date range
+      ) %>%
+      summarise(mean_temp = mean(min_t2mC, na.rm = TRUE)) %>%  # Calculate mean temperature between the start date and end date (for just one night study, this would be a two day average)
+      pull(mean_temp)) %>% # Extract the mean value
+  ungroup() %>% # Remove row-wise grouping 
+  filter(!is.na(avg_max_temp)) %>% # remove NA community or participants where no temp data for community
+
+  # add in temperature delta calculations ----
+  mutate(temp_delta = avg_max_temp - avg_min_temp, # difference in average max/min temp over sleep study
+         
+         high_max = avg_max_temp > median(avg_max_temp, na.rm = TRUE), #max temp for participant  is above average from study
+         
+         high_max_q3 = avg_max_temp > quantile(avg_max_temp, probs = 0.75, na.rm = TRUE), # max temp for part is above 3rd quartile
+         
+         high_min = avg_min_temp > median(avg_min_temp, na.rm = TRUE), #min temp for participant  is above average from study
+         
+         high_min_q3 = avg_min_temp > quantile(avg_min_temp, probs = 0.75, na.rm = TRUE), # max temp for part is above 3rd quartile
+         
+         delta_c = scale(temp_delta, center = TRUE, scale = FALSE), # center the delta so regression compares to average delta
+         
+         max_c = scale(avg_max_temp, center = TRUE, scale = FALSE), # center max temp so regression compares to average max temp
+         
+         min_c = scale(avg_min_temp, center = TRUE, scale = FALSE)) %>% # center min temp so regression compares to average max temp
+  
+  # add in the covariates ----
+  left_join(graphs_covariates) %>%
+  mutate(dob = lubridate::mdy(dob),
+         Start.Date = lubridate::ymd(Start.Date)) %>%
+  
+  # calculate age based on data of birth and survey time
+  mutate(age_at_start = time_length(interval(dob, Start.Date), unit = "years")) %>%
+  
+  ## filter out cases where participants don't have covariates 
+  filter(!is.na(bmi),
+         !is.na(married_bin),
+         !is.na(medlev_bin),
+         !is.na(age_at_start),
+         !is.na(pregchn))
+
+
+```
+
+
+# Exposure Distributions
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+# Define a consistent theme for all figures
+base_theme <- theme_bw(base_size = 14, base_family = "Helvetica") +
+  theme(
+    plot.title = element_text(face = "bold", size = 14, hjust = 0.5),
+    axis.title = element_text(face = "bold"),
+    strip.text = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+
+actigraphy_with_temp %>%
+  pivot_longer(c(avg_min_temp, avg_max_temp, temp_delta),
+               names_to = "variable", values_to = "value") %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(aes(y = ..density..), bins = 20,
+                 fill = "gray85", color = "white", alpha = 0.9) +
+  geom_density(color = "black", size = 1) +
+  facet_wrap(~ variable, scales = "free", ncol = 3) +
+  labs(
+    x = "T2M (°C)",
+    y = "Density",
+    title = "Distributions of Minimum, Maximum, and Delta T2M"
+  ) +
+  base_theme
+
+
+
+ggplot(actigraphy_with_temp, aes(x = avg_min_temp, y = avg_max_temp)) +
+  geom_point(alpha = 0.6, size = 2) +
+  geom_smooth(method = "lm", se = FALSE, color = "red", size = 1.2) +
+  labs(x = "Average Minimum T2M (°C)",
+       y = "Average Maximum T2M (°C)",
+       title = "Relationship Between Daily Minimum and Maximum T2M") +
+  base_theme
+
+
+ggplot(actigraphy_with_temp, aes(x = high_min, y = temp_delta, fill = high_min)) +
+  # Jittered points first so they appear *beneath* boxes
+  geom_jitter(aes(color = high_min),
+              width = 0.15, alpha = 0.9, size = 1.8, show.legend = FALSE) +
+  geom_boxplot(outlier.shape = NA, width = 0.5, alpha = 0.3, color = "black") +
+  scale_fill_manual(values = c("#1f77b4", "#ff7f0e"),
+                    labels = c("Below median nighttime temp", "Above median nighttime temp")) +
+  scale_color_manual(values = c("#1f77b4", "#ff7f0e")) +
+  labs(
+    x = NULL,
+    y = "Overnight Cooling (ΔT2M, °C)",
+    title = "Distribution of Cooling by Nighttime Temperature Strata"
+  ) +
+  base_theme +
+  theme(legend.position = "top") +
+  guides(fill = guide_legend(title = NULL))
+
+```
+
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+# Stratify data based on median delta (overnight cooling)
+delta_median_cutoff <- quantile(actigraphy_with_temp$temp_delta, 0.5, na.rm = TRUE)
+
+low_min_temp_median_cutoff <- actigraphy_with_temp %>%
+  filter(temp_delta <= delta_median_cutoff)
+
+high_min_temp_median_cutoff <- actigraphy_with_temp %>%
+  filter(temp_delta > delta_median_cutoff)
+
+
+# Add group label column
+low_min_temp_median_cutoff$group <- "Below Median"
+high_min_temp_median_cutoff$group <- "Above Median"
+
+#combine data with label
+combined_min_median_cutoff <- bind_rows(low_min_temp_median_cutoff, high_min_temp_median_cutoff)
+```
+
+
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## CREATE FUNCTION THAT PLOTS REGRESSION, RESIDUAL PLOT, AND QQ PLOT ----
+perform_regression_diagnostics <- function(data, formula, plot_title = "Regression Plot") {
+  # Fit model
+  model <- lm(formula = formula, data = data)
+
+  # Extract tidy model stats
+  model_tidy <- broom::tidy(model)
+  slope <- round(model_tidy$estimate[2], 3)
+  p_val <- signif(model_tidy$p.value[2], 3)
+
+  # Extract outcome (lhs) and predictor (rhs)
+  outcome_expr <- formula[[2]]
+  predictor_expr <- formula[[3]]
+
+  # Evaluate outcome/predictor in context of data for plotting
+  outcome_vals <- eval(outcome_expr, data)
+  predictor_vals <- eval(predictor_expr, data)
+
+  # Create plotting dataframe
+  plot_df <- data.frame(
+    predictor = predictor_vals,
+    outcome = outcome_vals,
+    resids = resid(model)
+  )
+
+  # Regression plot
+  reg_plot <- ggplot(plot_df, aes(x = predictor, y = outcome)) +
+    geom_point() +
+    geom_smooth(method = "lm") +
+    theme_minimal() +
+    labs(
+      title = plot_title,
+      subtitle = paste0("Slope: ", slope, ", p = ", p_val),
+      x = deparse(predictor_expr),
+      y = deparse(outcome_expr)
+    )
+
+  # Residual plot
+  resid_plot <- ggplot(plot_df, aes(x = predictor, y = resids)) +
+  geom_point() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  theme_minimal() +
+  labs(title = "Residuals vs. Average Max Temp", x = "Average Max Temp", y = "Residual")
+
+
+  # QQ plot
+  qq_plot <- ggplot(plot_df, aes(sample = resids)) +
+    stat_qq() +
+    stat_qq_line(color = "blue") +
+    theme_minimal() +
+    labs(title = "QQ Plot of Residuals", x = "Theoretical Quantiles", y = "Sample Quantiles")
+
+
+  # Patchwork layout
+  combined_plot <- reg_plot / (resid_plot | qq_plot)
+  print(combined_plot)
+
+  # Return model invisibly
+  invisible(model)
+}
+```
+
+
+# Participant Characteristics and Variable Distributions
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+library(dplyr)
+library(knitr)
+library(kableExtra)
+library(gtsummary)
+
+participant_summary <- combined_min_median_cutoff %>%
+  group_by(mstudyid) %>%
+  slice(1) %>%  # keep first record per participant
+  ungroup() 
+  
+
+participant_summary_non_stratified <- participant_summary %>%
+  select(
+    age_at_start, bmi, ses, pregchn, married_bin, medlev_bin,
+    Sleep.Time..mins., Sleep.Percent,Wake.Time..mins.,
+    avg_min_temp, avg_max_temp, temp_delta
+  ) %>%
+  tbl_summary(
+    type = list(
+      all_continuous() ~ "continuous",
+      pregchn ~ "continuous",
+      ses ~ "categorical",
+      married_bin ~ "categorical",
+      medlev_bin ~ "categorical"
+    ),
+    statistic = list(
+      all_continuous() ~ "{median} ({p25}, {p75})"
+    ),
+    digits = list(all_continuous() ~ 1),
+    label = list(
+      age_at_start ~ "Age (years)",
+      bmi ~ "BMI (kg/m²)",
+      ses ~ "SES (1–5)",
+      pregchn ~ "Previous pregnancies at enrollment",
+      married_bin ~ "Marital status",
+      medlev_bin ~ "Education level",
+      Sleep.Time..mins. ~ "Total sleep time (mins)",
+      Sleep.Percent ~ "Sleep percent (%)",
+      Wake.Time..mins. ~ "Wake time (mins)",
+      avg_min_temp ~ "Minimum T2M (°C)",
+      avg_max_temp ~ "Maximum T2M (°C)",
+      temp_delta ~ "Overnight cooling (ΔT2M, °C)"
+    ),
+    missing = "ifany"
+  ) %>%
+  bold_labels() %>%
+  modify_header(
+    label ~ "**Characteristic**",
+    all_stat_cols() ~ "**Median (IQR) or n (%)**"
+  ) %>%
+  as_gt() %>%
+  gt::tab_options(
+    table.font.size = gt::px(12),
+    table.width = gt::pct(60),
+    data_row.padding = gt::px(4),
+    column_labels.font.weight = "bold"
+  ) %>%
+  gt::tab_source_note(
+    source_note = md("**Note.** Higher SES values indicate lower poverty (1 = least poor, 5 = very poor).")
+  )
+
+
+gtsave(
+  data = participant_summary_non_stratified,
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_participant_characteristics_no_strata.rtf")
+)
+
+library(gridExtra)
+### STRATIFIED VERSION ------
+
+# build stratified summary table
+episode_level_summary_strata <- combined_min_median_cutoff %>%
+  select(
+    group,
+    age_at_start,
+    bmi,
+    ses,
+    pregchn,
+    married_bin,
+    medlev_bin,
+    Sleep.Time..mins.,
+    Wake.Time..mins.,
+    Sleep.Percent,
+    avg_min_temp,
+    avg_max_temp,
+    temp_delta
+  ) %>%
+  tbl_summary(
+    by = group,
+    type = list(
+      all_continuous() ~ "continuous",
+      ses ~ "categorical",
+      pregchn ~ "continuous",
+      married_bin ~ "categorical",
+      medlev_bin ~ "categorical"
+    ),
+    statistic = list(
+      all_continuous() ~ "{median} ({p25}, {p75})"
+    ),
+    digits = list(all_continuous() ~ 1),
+    label = list(
+      age_at_start ~ "Age (years)",
+      bmi ~ "BMI (kg/m²)",
+      ses ~ "SES (1–5)",
+      pregchn ~ "Previous pregnancies at enrollment",
+      married_bin ~ "Marital status",
+      medlev_bin ~ "Education level",
+      Sleep.Time..mins. ~ "Total sleep time (mins)",
+      Sleep.Percent ~ "Sleep percent (%)",
+      Wake.Time..mins. ~ "Wake time (mins)",
+      avg_min_temp ~ "Minimum T2M (°C)",
+      avg_max_temp ~ "Maximum T2M (°C)",
+      temp_delta ~ "Overnight cooling (ΔT2M, °C)"
+    ),
+    missing = "ifany"
+  ) %>%
+  bold_labels() %>%
+  modify_header(
+    label ~ "**Characteristic**",
+    all_stat_cols() ~ "**Median (IQR) or n (%)**"
+  ) %>%
+  as_gt() %>%
+  gt::tab_options(
+    table.font.size = gt::px(12),
+    table.width = gt::pct(60),
+    data_row.padding = gt::px(4),
+    column_labels.font.weight = "bold"
+  ) %>%
+  gt::tab_source_note(
+    source_note = md("**Note.** Higher SES values indicate lower poverty (1 = least poor, 5 = very poor).")
+  )
+
+gtsave(
+  data = episode_level_summary_strata,
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_episode_level_summary_strata.rtf")
+)
+
+
+
+```
+
+
+# Compare characteristics of sleep study participants to broader graphs cohort
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+
+# calculate midpoint of actigraphy data so can calculate age comparison between actigraphy sample and wider GRAPHS cohort
+start_date <- as.Date(min(actigraphy_simple_full$Start.Date))
+end_date   <- as.Date(max(actigraphy_simple_full$Start.Date))
+midpoint_date <- start_date + as.numeric(difftime(end_date, start_date, units = "days")) / 2
+
+actigraphy_ids <- unique(actigraphy_with_temp$mstudyid)
+
+combined_samples_clean <- graphs_covariates %>%
+  mutate(
+    dob = mdy(dob),
+    age_at_reference = time_length(interval(dob, midpoint_date), "years"),
+    group = if_else(mstudyid %in% actigraphy_ids, "Actigraphy", "Non-Actigraphy")
+  ) %>%
+  mutate(
+    group = factor(group, levels = c("Actigraphy", "Non-Actigraphy")),
+    ses = factor(ses, levels = 1:5)
+  )
+
+table_graphs <- combined_samples_clean %>%
+  select(
+    group,
+    age_at_reference,
+    bmi,
+    ses,
+    pregchn,
+    married_bin,
+    medlev_bin
+  ) %>%
+  tbl_summary(
+    by = group,
+    type = list(
+      all_continuous() ~ "continuous",
+      ses ~ "categorical",
+      married_bin ~ "categorical",
+      medlev_bin ~ "categorical"
+    ),
+    statistic = list(
+      all_continuous() ~ "{median} ({p25}, {p75})"
+    ),
+    digits = list(all_continuous() ~ 1),
+    label = list(
+      age_at_reference ~ "Age (years)",
+      bmi ~ "BMI (kg/m²)",
+      ses ~ "SES (1–5)",
+      pregchn ~ "Previous pregnancies at enrollment",
+      married_bin ~ "Marital status",
+      medlev_bin ~ "Education level"
+    ),
+    missing = "ifany"
+  ) %>%
+  bold_labels() %>%
+  modify_header(
+    label ~ "**Characteristic**",
+    all_stat_cols() ~ "**Median (IQR) or n (%)**"
+  ) %>%
+  as_gt() %>%
+  gt::tab_options(
+    table.font.size = gt::px(12),
+    table.width = gt::pct(60),
+    data_row.padding = gt::px(4),
+    column_labels.font.weight = "bold"
+  ) %>%
+  gt::tab_source_note(
+    source_note = md("**Note.** Higher SES values indicate lower poverty (1 = least poor, 5 = very poor).")
+  )
+
+gtsave(
+  data = table_graphs,
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_table_graphs_comp.rtf")
+)
+
+```
+
+
+
+# Model Results
+
+```{r}
+library(glue)
+
+## helper function for captions
+extract_lmer_stats <- function(model, term) {
+  sm <- summary(model)
+  est <- unname(lme4::fixef(model)[term])
+  ci  <- suppressMessages(confint(model, method = "Wald"))[term, ]
+  p   <- sm$coefficients[term, "Pr(>|t|)"]
+  n   <- nobs(model)
+
+  p_text <- ifelse(is.na(p), "NA",
+                   ifelse(p < 0.001, "< 0.001", formatC(p, digits = 4, format = "f")))
+
+  list(
+    beta = round(est, 3),
+    ci_lo = round(ci[1], 3),
+    ci_hi = round(ci[2], 3),
+    p = p_text,
+    n = n
+  )
+}
+
+## Helper to print model results as a readable table
+print_stats_table <- function(outcome_label, full, below, above, interact = NULL) {
+  models <- c("Full sample", "Below-median delta", "Above-median delta")
+  betas  <- c(full$beta,  below$beta,  above$beta)
+  ci_lo  <- c(full$ci_lo, below$ci_lo, above$ci_lo)
+  ci_hi  <- c(full$ci_hi, below$ci_hi, above$ci_hi)
+  pvals  <- c(full$p,     below$p,     above$p)
+  ns     <- c(full$n,     below$n,     above$n)
+
+  if (!is.null(interact)) {
+    models <- c(models, "Interaction term")
+    betas  <- c(betas,  interact$beta)
+    ci_lo  <- c(ci_lo,  interact$ci_lo)
+    ci_hi  <- c(ci_hi,  interact$ci_hi)
+    pvals  <- c(pvals,  interact$p)
+    ns     <- c(ns,     interact$n)
+  }
+
+  df <- data.frame(Model = models, Beta = betas, CI_low = ci_lo, CI_high = ci_hi,
+                   P_value = pvals, N = ns)
+  df$`Beta (95% CI)` <- paste0(df$Beta, " (", df$CI_low, ", ", df$CI_high, ")")
+  df <- df[, c("Model", "Beta (95% CI)", "P_value", "N")]
+  names(df)[3] <- "P-value"
+  cat("\n**", outcome_label, "**\n")
+  print(knitr::kable(df, format = "markdown", align = c("l","r","r","r")))
+  if (!is.null(interact)) {
+    cat("\n*Interaction term: slope difference between above- and below-median delta groups (from a single model with avg_min_temp × delta group interaction).*\n")
+  }
+}
+
+```
+
+## Sleep Duration
+
+### Total Sleep Time
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+
+## Temp vs TST top plot ----
+model_temp <- lmer(Sleep.Time..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                   data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(fixef(model_temp)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_temp <- signif(summary_temp$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_temp <- ifelse(p_value_temp < 0.001, "<0.001", p_value_temp)
+p_value_temp
+
+ci_temp <- confint(model_temp, method = "Wald")["avg_min_temp", ]
+ci_temp
+
+r2_vals <- performance::r2(model_temp)
+r_squared_temp <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_temp <- nobs(model_temp)
+
+## helper function to calc mode
+Mode <- function(x) {
+  ux <- na.omit(x)
+  ux <- ux[!is.na(ux)]
+  tab <- table(ux)
+  names(tab)[which.max(tab)]
+}
+
+# Create prediction grid for top plot
+pred_data_temp <- data.frame(
+  avg_min_temp = seq(min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     max(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     length.out = 100),
+  age_at_start = mean(combined_min_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(combined_min_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(combined_min_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(combined_min_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(combined_min_median_cutoff$married_bin),
+                       levels = levels(combined_min_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(combined_min_median_cutoff$medlev_bin),
+                       levels = levels(combined_min_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_temp <- predict(model_temp, newdata = pred_data_temp, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_temp$pred <- pred_temp$fit
+pred_data_temp$ci_lower <- pred_temp$fit - 1.96 * pred_temp$se.fit
+pred_data_temp$ci_upper <- pred_temp$fit + 1.96 * pred_temp$se.fit
+
+# Plot using actual LMM predictions + confidence ribbon
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Sleep.Time..mins.)) +
+  geom_ribbon(data = pred_data_temp,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "grey50", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_temp, aes(x = avg_min_temp, y = pred),
+            color = "black", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "A.  Effect of T2M on Total Sleep Time",
+    x = "Minimum T2M (°C)",
+    y = "Total Sleep Time (mins)"
+  ) +
+  # annotate("text",
+  #          x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.2,
+  #          y = max(combined_min_median_cutoff$Sleep.Time..mins., na.rm = TRUE) - 300,
+  #          label = paste("Slope =", slope_temp,
+  #                        "\nP =", p_value_temp,
+  #                        "\nR² =", r_squared_temp,
+  #                        "\nN =", n_temp),
+  #          hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.45),
+    plot.subtitle = element_text(hjust = 0.45),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+    )
+
+
+
+## Stratified models and plots  ----
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE)
+ylim_shared <- range(combined_min_median_cutoff$Sleep.Time..mins., na.rm = TRUE)
+
+
+## BELOW MEDIAN DELTA GROUP ---- 
+
+model_below <- lmer(Sleep.Time..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                 data = low_min_temp_median_cutoff)
+
+summary_below <- summary(model_below)
+
+slope_below <- round(fixef(model_below)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_below <- signif(summary_below$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_below <- ifelse(p_value_below < 0.001, "<0.001", p_value_below)
+
+ci_temp <- confint(model_below, method = "Wald")["avg_min_temp", ]
+ci_temp
+
+r2_vals <- performance::r2(model_below)
+r_squared_below <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_below <- nobs(model_below)
+
+
+# Generate prediction grid for below median group
+pred_data_below <- data.frame(
+  avg_min_temp = seq(min(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                max(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(low_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(low_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(low_min_temp_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(low_min_temp_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(low_min_temp_median_cutoff$married_bin),
+                       levels = levels(low_min_temp_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(low_min_temp_median_cutoff$medlev_bin),
+                       levels = levels(low_min_temp_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_below <- predict(model_below, newdata = pred_data_below, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_below$pred <- pred_below$fit
+pred_data_below$ci_lower <- pred_below$fit - 1.96 * pred_below$se.fit
+pred_data_below$ci_upper <- pred_below$fit + 1.96 * pred_below$se.fit
+
+# Plot
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Sleep.Time..mins.)) +
+  geom_ribbon(data = pred_data_below,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "grey60", alpha = 0.25, inherit.aes = FALSE) +
+  geom_line(data = pred_data_below, aes(x = avg_min_temp, y = pred),
+            color = "black", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "B.  Below Median Delta",
+    x = "Minimum T2M (°C)",
+    y = "Total Sleep Time (mins)"
+  ) +
+  # annotate("text",
+  #          x = min(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.1,
+  #          y = max(low_min_temp_median_cutoff$Sleep.Time..mins., na.rm = TRUE) - 350,
+  #          label = paste("Slope =", slope_below,
+  #                        "\nP =", p_value_below,
+  #                        "\nR² =", r_squared_below,
+  #                        "\nN =", n_below),
+  #          hjust = 0, vjust = 0.25, size = 4) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")
+  )
+
+
+
+
+
+model_above <- lmer(Sleep.Time..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                 data = high_min_temp_median_cutoff)
+
+summary_above <- summary(model_above)
+
+slope_above <- round(fixef(model_above)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_above <- signif(summary_above$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_above <- ifelse(p_value_above < 0.001, "<0.001", p_value_above)
+
+ci_temp <- confint(model_above, method = "Wald")["avg_min_temp", ]
+ci_temp
+
+r2_vals <- performance::r2(model_above)
+r_squared_above <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_above <- nobs(model_above)
+
+# Prediction grid
+pred_data_above <- data.frame(
+  avg_min_temp = seq(min(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                max(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(high_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(high_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(high_min_temp_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(high_min_temp_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(high_min_temp_median_cutoff$married_bin),
+                       levels = levels(high_min_temp_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(high_min_temp_median_cutoff$medlev_bin),
+                       levels = levels(high_min_temp_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_above <- predict(model_above, newdata = pred_data_above, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_above$pred <- pred_above$fit
+pred_data_above$ci_lower <- pred_above$fit - 1.96 * pred_above$se.fit
+pred_data_above$ci_upper <- pred_above$fit + 1.96 * pred_above$se.fit
+
+# Plot
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Sleep.Time..mins.)) +
+  geom_ribbon(data = pred_data_above,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "grey30", alpha = 0.25, inherit.aes = FALSE) +
+  geom_line(data = pred_data_above, aes(x = avg_min_temp, y = pred),
+            color = "black", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "C.  Above Median Delta",
+    x = "Minimum T2M (°C)",
+    y = "Total Sleep Time (mins)"
+  ) +
+  # annotate("text",
+  #          x = min(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE) - 1.5,
+  #          y = max(high_min_temp_median_cutoff$Sleep.Time..mins., na.rm = TRUE) - 300,
+  #          label = paste("Slope =", slope_above,
+  #                        "\nP =", p_value_above,
+  #                        "\nR² =", r_squared_above,
+  #                        "\nN =", n_above),
+  #          hjust = 0, vjust = 1, size = 4) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")
+  )
+
+
+
+
+
+
+# 1) Remove per-plot big titles; keep short labels on B/C
+plot_temp  <- plot_temp  + labs(title = NULL)
+plot_below <- plot_below + labs(title = "Below-Median Delta")
+plot_above <- plot_above + labs(title = "Above-Median Delta")
+
+# Build with-points version
+plot_temp_pts  <- plot_temp  + geom_point(alpha = 0.5,  size = 2,   color = "black")
+plot_below_pts <- plot_below + geom_point(alpha = 0.65, size = 1.8, color = "black")
+plot_above_pts <- plot_above + geom_point(alpha = 0.65, size = 1.8, color = "black")
+
+bottom_row_pts <- plot_below_pts + plot_above_pts + plot_layout(ncol = 2)
+
+final_plot_with_pts <- (plot_temp_pts / bottom_row_pts) +
+  plot_annotation(
+    tag_levels = "A",
+    tag_suffix = ".",
+    theme = theme(plot.tag = element_text(face = "bold", size = 14))
+  )
+
+final_plot_with_pts
+
+# Save PNG (for HTML)
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_tst_highres.png"),
+  plot = final_plot_with_pts,
+  width = 12, height = 10, units = "in", dpi = 600, bg = "white"
+)
+
+# Save PDF
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_tst_with_points.pdf"),
+  plot = final_plot_with_pts,
+  width = 12, height = 10, units = "in", bg = "white"
+)
+
+
+
+## get p value for interaction for caption
+model_interaction <- lmer(
+  Sleep.Time..mins. ~ avg_min_temp * group +
+    age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid),
+  data = combined_min_median_cutoff
+)
+
+summary(model_interaction)
+
+interact_stats <- extract_lmer_stats(model_interaction, "avg_min_temp:groupBelow Median")
+
+full_stats  <- extract_lmer_stats(model_temp,  "avg_min_temp")
+below_stats <- extract_lmer_stats(model_below, "avg_min_temp")
+above_stats <- extract_lmer_stats(model_above, "avg_min_temp")
+
+print_stats_table("Total Sleep Time (mins)", full_stats, below_stats, above_stats, interact_stats)
+```
+
+
+## Summary of Results
+
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+library(broom.mixed)
+library(dplyr)
+library(ggplot2)
+library(forcats)
+
+# ==== 1) Fit models for each outcome (adjusted, random intercept) ====
+# Update the outcome names here to match your columns:
+outcomes <- c(
+  "Sleep.Time..mins." = "Total Sleep Time (mins)",
+  "Sleep.Percent"     = "Sleep Efficiency (%)",
+  "Wake.Time..mins." = "Wake Minutes (mins)"
+)
+
+fit_main <- lapply(names(outcomes), function(y) {
+  fm <- reformulate(
+    c("avg_min_temp", "age_at_start", "bmi", "ses", "(1 | mstudyid)"),
+    response = y
+  )
+  m <- lme4::lmer(fm, data = combined_min_median_cutoff)
+  broom.mixed::tidy(m, effects = "fixed", conf.int = TRUE) |>
+    filter(term == "avg_min_temp") |>
+    mutate(outcome_var = y)
+}) |> bind_rows()
+
+main_effects <- fit_main |>
+  mutate(
+    outcome = outcomes[outcome_var],
+    outcome = factor(outcome, levels = rev(unname(outcomes))) # order top-to-bottom
+  )
+
+# ==== 2) Plot ====
+main_plot <- ggplot(main_effects,
+       aes(x = estimate, y = outcome)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.15) +
+  geom_point(size = 2.7) +
+  labs(
+    title = "Main Effects of Nighttime Heat",
+    subtitle = "Change in sleep outcomes per 1 °C increase in minimum T2M",
+    x = "Effect size (per 1 °C)", y = NULL
+  ) +
+  theme_bw(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title.x = element_text(face = "bold")
+  )
+
+main_plot_no_title <- main_plot + labs(title = NULL, subtitle = NULL)
+
+main_plot
+main_plot_no_title
+
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_summary_main_effects.pdf"),
+  plot = main_plot,
+  width = 7, height = 5, units = "in", bg = "white"
+)
+
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_summary_main_effects_no_title.pdf"),
+  plot = main_plot_no_title,
+  width = 7, height = 5, units = "in", bg = "white"
+)
+
+
+# Ensure you have your strata data frames ready like you used above:
+# low_min_temp_median_cutoff, high_min_temp_median_cutoff
+
+fit_strata <- function(dat, stratum_label) {
+  lapply(names(outcomes), function(y) {
+    fm <- reformulate(
+      c("avg_min_temp", "age_at_start", "bmi", "ses", "(1 | mstudyid)"),
+      response = y
+    )
+    m <- lme4::lmer(fm, data = dat)
+    broom.mixed::tidy(m, effects = "fixed", conf.int = TRUE) |>
+      filter(term == "avg_min_temp") |>
+      mutate(outcome_var = y, stratum = stratum_label)
+  }) |> bind_rows()
+}
+
+strat_below <- fit_strata(low_min_temp_median_cutoff,  "Below-Median Delta")
+strat_above <- fit_strata(high_min_temp_median_cutoff, "Above-Median Delta")
+
+strat_effects <- bind_rows(strat_below, strat_above) |>
+  mutate(
+    outcome = outcomes[outcome_var],
+    outcome = factor(outcome, levels = rev(unname(outcomes))),
+    stratum = factor(stratum, levels = c("Below-Median Delta", "Above-Median Delta"))
+  )
+
+strat_plot <- ggplot(strat_effects,
+       aes(x = estimate, y = outcome, shape = stratum)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.15,
+                 position = position_dodge(width = 0.5), color = "black") +
+  geom_point(size = 3, position = position_dodge(width = 0.5), color = "black", fill = "black") +
+  scale_shape_manual(values = c("Below-Median Delta" = 16, "Above-Median Delta" = 17)) +
+  labs(
+    title = "Stratified Effects of Nighttime Heat on Sleep",
+    subtitle = "Estimated change in sleep outcomes per 1 °C increase in minimum T2M,\nstratified by high vs. low overnight cooling (delta)",
+    x = "Effect size (per 1 °C minimum T2M)", y = NULL, shape = NULL
+  ) +
+  theme_bw(base_size = 14) +
+  theme(
+    legend.position = "top",
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title.x = element_text(face = "bold")
+  )
+
+strat_plot
+
+# No-title version for Word submission
+strat_plot_no_title <- strat_plot + labs(title = NULL, subtitle = NULL)
+strat_plot_no_title
+
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_summary_stratified.pdf"),
+  plot = strat_plot,
+  width = 7, height = 5, units = "in", bg = "white"
+)
+
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_summary_stratified_no_title.pdf"),
+  plot = strat_plot_no_title,
+  width = 7, height = 5, units = "in", bg = "white"
+)
+```
+
+
+## Sensitivity Table: Full Sample Results (2m Air Temperature)
+
+```{r sensitivity_table_t2m, echo=FALSE, message=FALSE, warning=FALSE}
+
+all_outcomes <- c(
+  "Sleep.Time..mins."           = "Total Sleep Time (mins)",
+  "Sleep.Percent"               = "Sleep Efficiency (%)",
+  "Wake.Time..mins."            = "Wake Time (mins)",
+  "Number.of.Awakenings"        = "Number of Awakenings",
+  "Mean.Awakening..mins."       = "Mean Awakening Minutes",
+  "Sleep.Onset.Latency..mins."  = "Sleep Onset Latency (mins)",
+  "Wake.Onset.to.Offset..mins." = "Wake Onset to Offset (mins)"
+)
+
+covariates_adj <- c("age_at_start", "bmi", "ses", "pregchn", "married_bin", "medlev_bin", "(1 | mstudyid)")
+
+run_model_s <- function(outcome, data, adjusted = TRUE) {
+  predictors <- if (adjusted) c("avg_min_temp", covariates_adj) else c("avg_min_temp", "(1 | mstudyid)")
+  fm <- reformulate(predictors, response = outcome)
+  lmerTest::lmer(fm, data = data)
+}
+
+get_stats_s <- function(m) {
+  est      <- lme4::fixef(m)["avg_min_temp"]
+  ci       <- suppressMessages(confint(m, method = "Wald")["avg_min_temp", ])
+  coef_tbl <- coef(summary(m))
+  p        <- coef_tbl["avg_min_temp", "Pr(>|t|)"]
+  list(beta = round(est, 3), lo = round(ci[1], 3), hi = round(ci[2], 3), p = p)
+}
+
+fmt_ci_s <- function(s) paste0(s$beta, " (", s$lo, ", ", s$hi, ")")
+fmt_p_s  <- function(p) if (p < 0.001) "< 0.001" else format(round(p, 3), nsmall = 3)
+
+table_rows <- lapply(names(all_outcomes), function(y) {
+  u <- get_stats_s(run_model_s(y, combined_min_median_cutoff, adjusted = FALSE))
+  a <- get_stats_s(run_model_s(y, combined_min_median_cutoff, adjusted = TRUE))
+  data.frame(
+    Outcome       = all_outcomes[[y]],
+    Unadj_Beta_CI = fmt_ci_s(u),
+    Unadj_p       = fmt_p_s(u$p),
+    Adj_Beta_CI   = fmt_ci_s(a),
+    Adj_p         = fmt_p_s(a$p),
+    stringsAsFactors = FALSE
+  )
+}) |> bind_rows()
+
+names(table_rows) <- c("Outcome", "Unadjusted β (95% CI)", "p-value", "Adjusted β (95% CI)", "p-value ")
+
+cat("\n**Sensitivity Table: Associations between T2Mmin and Sleep Outcomes (2m Air Temperature)**\n\n")
+print(knitr::kable(table_rows, format = "markdown", align = c("l","r","r","r","r")))
+cat("\n*β represents the change in outcome per 1°C increase in nighttime 2m air temperature (T2Mmin). Unadjusted models include only T2Mmin and a random intercept for participant. Adjusted models additionally include age, BMI, parity, marital status, education level, and socioeconomic status. N = 167.*\n")
+```
+
+
+# Supplementary Figures
+
+
+## Sleep Efficiency
+
+### Sleep Percent
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+
+## Temp vs sleep percent top plot ----
+model_temp <- lmer(Sleep.Percent ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                   data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(fixef(model_temp)["avg_min_temp"], 2)
+slope_temp
+
+confint(model_temp, method = "Wald")["avg_min_temp", ]
+
+# P-value for avg_min_temp
+p_value_temp <- signif(summary_temp$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_temp <- ifelse(p_value_temp < 0.001, "<0.001", p_value_temp)
+p_value_temp
+
+r2_vals <- performance::r2(model_temp)
+r_squared_temp <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_temp <- nobs(model_temp)
+n_temp
+
+## helper function to calc mode
+Mode <- function(x) {
+  ux <- na.omit(x)
+  ux <- ux[!is.na(ux)]
+  tab <- table(ux)
+  names(tab)[which.max(tab)]
+}
+
+# Create prediction grid for top plot
+pred_data_temp <- data.frame(
+  avg_min_temp = seq(min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     max(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     length.out = 100),
+  age_at_start = mean(combined_min_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(combined_min_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(combined_min_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(combined_min_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(combined_min_median_cutoff$married_bin),
+                       levels = levels(combined_min_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(combined_min_median_cutoff$medlev_bin),
+                       levels = levels(combined_min_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_temp <- predict(model_temp, newdata = pred_data_temp, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_temp$pred <- pred_temp$fit
+pred_data_temp$ci_lower <- pred_temp$fit - 1.96 * pred_temp$se.fit
+pred_data_temp$ci_upper <- pred_temp$fit + 1.96 * pred_temp$se.fit
+
+# Plot using actual LMM predictions + confidence ribbon
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Sleep.Percent)) +
+  geom_ribbon(data = pred_data_temp,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "grey50", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_temp, aes(x = avg_min_temp, y = pred),
+            color = "black", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "A.  Effect of T2M on Sleep Percent",
+    x = "Minimum T2M (°C)",
+    y = "Sleep Percent"
+  ) +
+  # annotate("text",
+  #          x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.2,
+  #          y = max(combined_min_median_cutoff$Sleep.Percent, na.rm = TRUE) - 30,
+  #          label = paste("Slope =", slope_temp,
+  #                        "\nP =", p_value_temp,
+  #                        "\nR² =", r_squared_temp,
+  #                        "\nN =", n_temp),
+  #          hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.45),
+    plot.subtitle = element_text(hjust = 0.45),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+
+
+
+
+## Stratified models and plots  ----
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE)
+ylim_shared <- range(combined_min_median_cutoff$Sleep.Percent, na.rm = TRUE)
+
+
+## BELOW MEDIAN DELTA GROUP ---- 
+
+model_below <- lmer(Sleep.Percent ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                 data = low_min_temp_median_cutoff)
+
+summary_below <- summary(model_below)
+
+slope_below <- round(fixef(model_below)["avg_min_temp"], 2)
+slope_below
+
+confint(model_below, method = "Wald")["avg_min_temp", ]
+
+# P-value for avg_min_temp
+p_value_below <- signif(summary_below$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_below <- ifelse(p_value_below < 0.001, "<0.001", p_value_below)
+p_value_below
+
+r2_vals <- performance::r2(model_below)
+r_squared_below <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+r_squared_below
+
+n_below <- nobs(model_below)
+n_below
+
+# Generate prediction grid for below median group
+pred_data_below <- data.frame(
+  avg_min_temp = seq(min(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                max(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(low_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(low_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(low_min_temp_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(low_min_temp_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(low_min_temp_median_cutoff$married_bin),
+                       levels = levels(low_min_temp_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(low_min_temp_median_cutoff$medlev_bin),
+                       levels = levels(low_min_temp_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_below <- predict(model_below, newdata = pred_data_below, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_below$pred <- pred_below$fit
+pred_data_below$ci_lower <- pred_below$fit - 1.96 * pred_below$se.fit
+pred_data_below$ci_upper <- pred_below$fit + 1.96 * pred_below$se.fit
+
+# Plot
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Sleep.Percent)) +
+  geom_ribbon(data = pred_data_below,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "#1f77b4", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_below, aes(x = avg_min_temp, y = pred),
+            color = "#1f77b4", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "B.  Below Median Delta",
+    x = "Minimum T2M (°C)",
+    y = "Sleep Percent"
+  ) +
+  # annotate("text",
+  #          x = min(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.1,
+  #          y = max(low_min_temp_median_cutoff$Sleep.Percent, na.rm = TRUE) - 40,
+  #          label = paste("Slope =", slope_below,
+  #                        "\nP =", p_value_below,
+  #                        "\nR² =", r_squared_below,
+  #                        "\nN =", n_below),
+  #          hjust = 0, vjust = 0.25, size = 4) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+model_above <- lmer(Sleep.Percent ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                 data = high_min_temp_median_cutoff)
+
+summary_above <- summary(model_above)
+
+slope_above <- round(fixef(model_above)["avg_min_temp"], 2)
+slope_above
+
+confint(model_above, method = "Wald")["avg_min_temp", ]
+
+
+# P-value for avg_min_temp
+p_value_above <- signif(summary_above$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_above <- ifelse(p_value_above < 0.001, "<0.001", p_value_above)
+p_value_above
+
+r2_vals <- performance::r2(model_above)
+r_squared_above <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+r_squared_above
+
+n_above <- nobs(model_above)
+n_above
+
+# Prediction grid
+pred_data_above <- data.frame(
+  avg_min_temp = seq(min(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                max(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(high_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(high_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(high_min_temp_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(high_min_temp_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(high_min_temp_median_cutoff$married_bin),
+                       levels = levels(high_min_temp_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(high_min_temp_median_cutoff$medlev_bin),
+                       levels = levels(high_min_temp_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_above <- predict(model_above, newdata = pred_data_above, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_above$pred <- pred_above$fit
+pred_data_above$ci_lower <- pred_above$fit - 1.96 * pred_above$se.fit
+pred_data_above$ci_upper <- pred_above$fit + 1.96 * pred_above$se.fit
+
+# Plot
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Sleep.Percent)) +
+  geom_ribbon(data = pred_data_above,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "#ff7f0e", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_above, aes(x = avg_min_temp, y = pred),
+            color = "#ff7f0e", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "C.  Above Median Delta",
+    x = "Minimum T2M (°C)",
+    y = "Sleep Percent"
+  ) +
+  # annotate("text",
+  #          x = min(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE) - 1.5,
+  #          y = max(high_min_temp_median_cutoff$Sleep.Percent, na.rm = TRUE) - 30,
+  #          label = paste("Slope =", slope_above,
+  #                        "\nP =", p_value_above,
+  #                        "\nR² =", r_squared_above,
+  #                        "\nN =", n_above),
+  #          hjust = 0, vjust = 1, size = 4) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+
+# 1) Remove per-plot big titles; keep short labels on B/C
+plot_temp  <- plot_temp  + labs(title = NULL)
+plot_below <- plot_below + labs(title = "Below-Median Delta")
+plot_above <- plot_above + labs(title = "Above-Median Delta")
+
+# Build with-points version
+plot_temp_pts  <- plot_temp  + geom_point(alpha = 0.5,  size = 2,   color = "black")
+plot_below_pts <- plot_below + geom_point(alpha = 0.65, size = 1.8, color = "#1f77b4")
+plot_above_pts <- plot_above + geom_point(alpha = 0.65, size = 1.8, color = "#ff7f0e")
+
+bottom_row_pts <- plot_below_pts + plot_above_pts + plot_layout(ncol = 2)
+
+final_plot_with_pts <- (plot_temp_pts / bottom_row_pts) +
+  plot_annotation(
+    tag_levels = "A",
+    tag_suffix = ".",
+    theme = theme(plot.tag = element_text(face = "bold", size = 14))
+  )
+
+final_plot_with_pts
+
+# Save PNG (for HTML)
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_sleep_percent_highres.png"),
+  plot = final_plot_with_pts,
+  width = 12, height = 10, units = "in", dpi = 600, bg = "white"
+)
+
+# Save PDF
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_sleep_percent_with_points.pdf"),
+  plot = final_plot_with_pts,
+  width = 12, height = 10, units = "in", bg = "white"
+)
+
+
+## get p value for interaction for caption
+model_interaction <- lmer(
+  Sleep.Percent ~ avg_min_temp * group +
+    age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid),
+  data = combined_min_median_cutoff
+)
+
+summary(model_interaction)
+
+interact_stats <- extract_lmer_stats(model_interaction, "avg_min_temp:groupBelow Median")
+
+full_stats  <- extract_lmer_stats(model_temp,  "avg_min_temp")
+below_stats <- extract_lmer_stats(model_below, "avg_min_temp")
+above_stats <- extract_lmer_stats(model_above, "avg_min_temp")
+
+print_stats_table("Sleep Efficiency (%)", full_stats, below_stats, above_stats, interact_stats)
+
+```
+
+
+
+
+## Sleep Fragmentation
+
+### Wake Time Minutes
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+
+## Temp vs wake time mins top plot ----
+model_temp <- lmer(Wake.Time..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                   data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(fixef(model_temp)["avg_min_temp"], 2)
+slope_temp
+
+confint(model_temp, method = "Wald")["avg_min_temp", ]
+
+
+# P-value for avg_min_temp
+p_value_temp <- signif(summary_temp$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_temp <- ifelse(p_value_temp < 0.001, "<0.001", p_value_temp)
+p_value_temp
+
+r2_vals <- performance::r2(model_temp)
+r_squared_temp <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_temp <- nobs(model_temp)
+
+## helper function to calc mode
+Mode <- function(x) {
+  ux <- na.omit(x)
+  ux <- ux[!is.na(ux)]
+  tab <- table(ux)
+  names(tab)[which.max(tab)]
+}
+
+# Create prediction grid for top plot
+pred_data_temp <- data.frame(
+  avg_min_temp = seq(min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     max(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     length.out = 100),
+  age_at_start = mean(combined_min_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(combined_min_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(combined_min_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(combined_min_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(combined_min_median_cutoff$married_bin),
+                       levels = levels(combined_min_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(combined_min_median_cutoff$medlev_bin),
+                       levels = levels(combined_min_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_temp <- predict(model_temp, newdata = pred_data_temp, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_temp$pred <- pred_temp$fit
+pred_data_temp$ci_lower <- pred_temp$fit - 1.96 * pred_temp$se.fit
+pred_data_temp$ci_upper <- pred_temp$fit + 1.96 * pred_temp$se.fit
+
+# Plot using actual LMM predictions + confidence ribbon
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Wake.Time..mins.)) +
+  geom_ribbon(data = pred_data_temp,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "grey50", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_temp, aes(x = avg_min_temp, y = pred),
+            color = "black", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "A.  Effect of T2M on Wake Time Minutes",
+    x = "Minimum T2M (°C)",
+    y = "Wake Time Minutes"
+  ) +
+  # annotate("text",
+  #          x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.2,
+  #          y = max(combined_min_median_cutoff$Wake.Time..mins., na.rm = TRUE) - 60,
+  #          label = paste("Slope =", slope_temp,
+  #                        "\nP =", p_value_temp,
+  #                        "\nR² =", r_squared_temp,
+  #                        "\nN =", n_temp),
+  #          hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.45),
+    plot.subtitle = element_text(hjust = 0.45),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+## Stratified models and plots  ----
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE)
+ylim_shared <- range(combined_min_median_cutoff$Wake.Time..mins., na.rm = TRUE)
+
+
+## BELOW MEDIAN DELTA GROUP ---- 
+
+model_below <- lmer(Wake.Time..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                 data = low_min_temp_median_cutoff)
+
+summary_below <- summary(model_below)
+
+slope_below <- round(fixef(model_below)["avg_min_temp"], 2)
+slope_below
+
+confint(model_below, method = "Wald")["avg_min_temp", ]
+
+
+# P-value for avg_min_temp
+p_value_below <- signif(summary_below$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_below <- ifelse(p_value_below < 0.001, "<0.001", p_value_below)
+p_value_below
+
+r2_vals <- performance::r2(model_below)
+r_squared_below <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_below <- nobs(model_below)
+
+
+# Generate prediction grid for below median group
+pred_data_below <- data.frame(
+  avg_min_temp = seq(min(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                max(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(low_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(low_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(low_min_temp_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(low_min_temp_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(low_min_temp_median_cutoff$married_bin),
+                       levels = levels(low_min_temp_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(low_min_temp_median_cutoff$medlev_bin),
+                       levels = levels(low_min_temp_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_below <- predict(model_below, newdata = pred_data_below, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_below$pred <- pred_below$fit
+pred_data_below$ci_lower <- pred_below$fit - 1.96 * pred_below$se.fit
+pred_data_below$ci_upper <- pred_below$fit + 1.96 * pred_below$se.fit
+
+# Plot
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Wake.Time..mins.)) +
+  geom_ribbon(data = pred_data_below,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "#1f77b4", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_below, aes(x = avg_min_temp, y = pred),
+            color = "#1f77b4", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "B.  Below Median Delta",
+    x = "Minimum T2M (°C)",
+    y = "Wake Time Minutes"
+  ) +
+  # annotate("text",
+  #          x = min(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.1,
+  #          y = max(low_min_temp_median_cutoff$Wake.Time..mins., na.rm = TRUE) - 30,
+  #          label = paste("Slope =", slope_below,
+  #                        "\nP =", p_value_below,
+  #                        "\nR² =", r_squared_below,
+  #                        "\nN =", n_below),
+  #          hjust = 0, vjust = 0.25, size = 4) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+model_above <- lmer(Wake.Time..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                 data = high_min_temp_median_cutoff)
+
+summary_above <- summary(model_above)
+
+slope_above <- round(fixef(model_above)["avg_min_temp"], 2)
+slope_above
+
+confint(model_above, method = "Wald")["avg_min_temp", ]
+
+
+# P-value for avg_min_temp
+p_value_above <- signif(summary_above$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_above <- ifelse(p_value_above < 0.001, "<0.001", p_value_above)
+p_value_above
+
+r2_vals <- performance::r2(model_above)
+r_squared_above <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_above <- nobs(model_above)
+
+# Prediction grid
+pred_data_above <- data.frame(
+  avg_min_temp = seq(min(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                max(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(high_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(high_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(high_min_temp_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(high_min_temp_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(high_min_temp_median_cutoff$married_bin),
+                       levels = levels(high_min_temp_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(high_min_temp_median_cutoff$medlev_bin),
+                       levels = levels(high_min_temp_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_above <- predict(model_above, newdata = pred_data_above, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_above$pred <- pred_above$fit
+pred_data_above$ci_lower <- pred_above$fit - 1.96 * pred_above$se.fit
+pred_data_above$ci_upper <- pred_above$fit + 1.96 * pred_above$se.fit
+
+# Plot
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Wake.Time..mins.)) +
+  geom_ribbon(data = pred_data_above,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "#ff7f0e", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_above, aes(x = avg_min_temp, y = pred),
+            color = "#ff7f0e", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "C.  Above Median Delta",
+    x = "Minimum T2M (°C)",
+    y = "Wake Time Minutes"
+  ) +
+  # annotate("text",
+  #          x = min(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE) - 1.5,
+  #          y = max(high_min_temp_median_cutoff$Wake.Time..mins., na.rm = TRUE) - 100,
+  #          label = paste("Slope =", slope_above,
+  #                        "\nP =", p_value_above,
+  #                        "\nR² =", r_squared_above,
+  #                        "\nN =", n_above),
+  #          hjust = 0, vjust = 1, size = 4) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+
+# 1) Remove per-plot big titles; keep short labels on B/C
+plot_temp  <- plot_temp  + labs(title = NULL)
+plot_below <- plot_below + labs(title = "Below-Median Delta")
+plot_above <- plot_above + labs(title = "Above-Median Delta")
+
+# Build with-points version
+plot_temp_pts  <- plot_temp  + geom_point(alpha = 0.5,  size = 2,   color = "black")
+plot_below_pts <- plot_below + geom_point(alpha = 0.65, size = 1.8, color = "#1f77b4")
+plot_above_pts <- plot_above + geom_point(alpha = 0.65, size = 1.8, color = "#ff7f0e")
+
+bottom_row_pts <- plot_below_pts + plot_above_pts + plot_layout(ncol = 2)
+
+final_plot_with_pts <- (plot_temp_pts / bottom_row_pts) +
+  plot_annotation(
+    tag_levels = "A",
+    tag_suffix = ".",
+    theme = theme(plot.tag = element_text(face = "bold", size = 14))
+  )
+
+final_plot_with_pts
+
+# Save PNG (for HTML)
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_wake_time_minutes_highres.png"),
+  plot = final_plot_with_pts,
+  width = 12, height = 10, units = "in", dpi = 600, bg = "white"
+)
+
+# Save PDF
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_wake_time_minutes_with_points.pdf"),
+  plot = final_plot_with_pts,
+  width = 12, height = 10, units = "in", bg = "white"
+)
+
+
+## get p value for interaction for caption
+model_interaction <- lmer(
+  Wake.Time..mins. ~ avg_min_temp * group +
+    age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid),
+  data = combined_min_median_cutoff
+)
+
+summary(model_interaction)
+
+interact_stats <- extract_lmer_stats(model_interaction, "avg_min_temp:groupBelow Median")
+
+full_stats  <- extract_lmer_stats(model_temp,  "avg_min_temp")
+below_stats <- extract_lmer_stats(model_below, "avg_min_temp")
+above_stats <- extract_lmer_stats(model_above, "avg_min_temp")
+
+print_stats_table("Wake Time Minutes", full_stats, below_stats, above_stats, interact_stats)
+
+```
+
+
+## STILL SUPPLEMENTAL (ORIGINAL SUPPLEMENTAL)
+
+### Number of Awakenings
+
+Number of times a participant awoke during their night of sleep.
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+
+## Temp vs Number of awakening top plot ----
+model_temp <- lmer(Number.of.Awakenings ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                   data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(fixef(model_temp)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_temp <- signif(summary_temp$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_temp <- ifelse(p_value_temp < 0.001, "<0.001", p_value_temp)
+
+r2_vals <- performance::r2(model_temp)
+r_squared_temp <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_temp <- nobs(model_temp)
+
+## helper function to calc mode
+Mode <- function(x) {
+  ux <- na.omit(x)
+  ux <- ux[!is.na(ux)]
+  tab <- table(ux)
+  names(tab)[which.max(tab)]
+}
+
+# Create prediction grid for top plot
+pred_data_temp <- data.frame(
+  avg_min_temp = seq(min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     max(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     length.out = 100),
+  age_at_start = mean(combined_min_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(combined_min_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(combined_min_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(combined_min_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(combined_min_median_cutoff$married_bin),
+                       levels = levels(combined_min_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(combined_min_median_cutoff$medlev_bin),
+                       levels = levels(combined_min_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_temp <- predict(model_temp, newdata = pred_data_temp, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_temp$pred <- pred_temp$fit
+pred_data_temp$ci_lower <- pred_temp$fit - 1.96 * pred_temp$se.fit
+pred_data_temp$ci_upper <- pred_temp$fit + 1.96 * pred_temp$se.fit
+
+# Plot using actual LMM predictions + confidence ribbon
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Number.of.Awakenings)) +
+  geom_ribbon(data = pred_data_temp,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "grey50", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_temp, aes(x = avg_min_temp, y = pred),
+            color = "black", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "A.  Effect of T2M on Number of Awakenings",
+    x = "Minimum T2M (°C)",
+    y = "Number of Awakenings"
+  ) +
+  # annotate("text",
+  #          x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) - 0.2,
+  #          y = max(combined_min_median_cutoff$Number.of.Awakenings, na.rm = TRUE) - 0,
+  #          label = paste("Slope =", slope_temp,
+  #                        "\nP =", p_value_temp,
+  #                        "\nR² =", r_squared_temp,
+  #                        "\nN =", n_temp),
+  #          hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.45),
+    plot.subtitle = element_text(hjust = 0.45),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+## Stratified models and plots  ----
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE)
+ylim_shared <- range(combined_min_median_cutoff$Number.of.Awakenings, na.rm = TRUE)
+
+
+## BELOW MEDIAN DELTA GROUP ---- 
+
+model_below <- lmer(Number.of.Awakenings ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                 data = low_min_temp_median_cutoff)
+
+summary_below <- summary(model_below)
+
+slope_below <- round(fixef(model_below)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_below <- signif(summary_below$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_below <- ifelse(p_value_below < 0.001, "<0.001", p_value_below)
+
+r2_vals <- performance::r2(model_below)
+r_squared_below <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_below <- nobs(model_below)
+
+
+# Generate prediction grid for below median group
+pred_data_below <- data.frame(
+  avg_min_temp = seq(min(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                max(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(low_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(low_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(low_min_temp_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(low_min_temp_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(low_min_temp_median_cutoff$married_bin),
+                       levels = levels(low_min_temp_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(low_min_temp_median_cutoff$medlev_bin),
+                       levels = levels(low_min_temp_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_below <- predict(model_below, newdata = pred_data_below, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_below$pred <- pred_below$fit
+pred_data_below$ci_lower <- pred_below$fit - 1.96 * pred_below$se.fit
+pred_data_below$ci_upper <- pred_below$fit + 1.96 * pred_below$se.fit
+
+# Plot
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Number.of.Awakenings)) +
+  geom_ribbon(data = pred_data_below,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "#1f77b4", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_below, aes(x = avg_min_temp, y = pred),
+            color = "#1f77b4", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "B.  Below Median Delta",
+    x = "Minimum T2M (°C)",
+    y = "Number of Awakenings"
+  ) +
+  # annotate("text",
+  #          x = min(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.1,
+  #          y = max(low_min_temp_median_cutoff$Number.of.Awakenings, na.rm = TRUE) - 10,
+  #          label = paste("Slope =", slope_below,
+  #                        "\nP =", p_value_below,
+  #                        "\nR² =", r_squared_below,
+  #                        "\nN =", n_below),
+  #          hjust = 0, vjust = 0.25, size = 4) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+model_above <- lmer(Number.of.Awakenings ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                 data = high_min_temp_median_cutoff)
+
+summary_above <- summary(model_above)
+
+slope_above <- round(fixef(model_above)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_above <- signif(summary_above$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_above <- ifelse(p_value_above < 0.001, "<0.001", p_value_above)
+
+r2_vals <- performance::r2(model_above)
+r_squared_above <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_above <- nobs(model_above)
+
+# Prediction grid
+pred_data_above <- data.frame(
+  avg_min_temp = seq(min(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                max(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(high_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(high_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(high_min_temp_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(high_min_temp_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(high_min_temp_median_cutoff$married_bin),
+                       levels = levels(high_min_temp_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(high_min_temp_median_cutoff$medlev_bin),
+                       levels = levels(high_min_temp_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_above <- predict(model_above, newdata = pred_data_above, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_above$pred <- pred_above$fit
+pred_data_above$ci_lower <- pred_above$fit - 1.96 * pred_above$se.fit
+pred_data_above$ci_upper <- pred_above$fit + 1.96 * pred_above$se.fit
+
+# Plot
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Number.of.Awakenings)) +
+  geom_ribbon(data = pred_data_above,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "#ff7f0e", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_above, aes(x = avg_min_temp, y = pred),
+            color = "#ff7f0e", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "C.  Above Median Delta",
+    x = "Minimum T2M (°C)",
+    y = "Number of Awakenings"
+  ) +
+  # annotate("text",
+  #          x = min(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE) - 2,
+  #          y = max(high_min_temp_median_cutoff$Number.of.Awakenings, na.rm = TRUE) - 2,
+  #          label = paste("Slope =", slope_above,
+  #                        "\nP =", p_value_above,
+  #                        "\nR² =", r_squared_above,
+  #                        "\nN =", n_above),
+  #          hjust = 0, vjust = 1, size = 4) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+# 1) Remove per-plot big titles; keep short labels on B/C
+plot_temp  <- plot_temp  + labs(title = NULL)
+plot_below <- plot_below + labs(title = "Below-Median Delta")
+plot_above <- plot_above + labs(title = "Above-Median Delta")
+
+# Build with-points version
+plot_temp_pts  <- plot_temp  + geom_point(alpha = 0.5,  size = 2,   color = "black")
+plot_below_pts <- plot_below + geom_point(alpha = 0.65, size = 1.8, color = "#1f77b4")
+plot_above_pts <- plot_above + geom_point(alpha = 0.65, size = 1.8, color = "#ff7f0e")
+
+bottom_row_pts <- plot_below_pts + plot_above_pts + plot_layout(ncol = 2)
+
+final_plot_with_pts <- (plot_temp_pts / bottom_row_pts) +
+  plot_annotation(
+    tag_levels = "A",
+    tag_suffix = ".",
+    theme = theme(plot.tag = element_text(face = "bold", size = 14))
+  )
+
+final_plot_with_pts
+
+# Save PNG (for HTML)
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_number_awakenings_highres.png"),
+  plot = final_plot_with_pts,
+  width = 12, height = 10, units = "in", dpi = 600, bg = "white"
+)
+
+# Save PDF
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_number_awakenings_with_points.pdf"),
+  plot = final_plot_with_pts,
+  width = 12, height = 10, units = "in", bg = "white"
+)
+
+## get p value for interaction for caption
+model_interaction <- lmer(
+  Number.of.Awakenings ~ avg_min_temp * group +
+    age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid),
+  data = combined_min_median_cutoff
+)
+
+summary(model_interaction)
+
+interact_stats <- extract_lmer_stats(model_interaction, "avg_min_temp:groupBelow Median")
+
+full_stats  <- extract_lmer_stats(model_temp,  "avg_min_temp")
+below_stats <- extract_lmer_stats(model_below, "avg_min_temp")
+above_stats <- extract_lmer_stats(model_above, "avg_min_temp")
+
+print_stats_table("Number of Awakenings", full_stats, below_stats, above_stats, interact_stats)
+
+```
+
+
+### Mean Awakening Mins
+
+Average length of time participant was awake during an awakening.
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+
+## Temp vs mean awakening mins top plot ----
+model_temp <- lmer(Mean.Awakening..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                   data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(fixef(model_temp)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_temp <- signif(summary_temp$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_temp <- ifelse(p_value_temp < 0.001, "<0.001", p_value_temp)
+
+r2_vals <- performance::r2(model_temp)
+r_squared_temp <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_temp <- nobs(model_temp)
+
+## helper function to calc mode
+Mode <- function(x) {
+  ux <- na.omit(x)
+  ux <- ux[!is.na(ux)]
+  tab <- table(ux)
+  names(tab)[which.max(tab)]
+}
+
+# Create prediction grid for top plot
+pred_data_temp <- data.frame(
+  avg_min_temp = seq(min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     max(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     length.out = 100),
+  age_at_start = mean(combined_min_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(combined_min_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(combined_min_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(combined_min_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(combined_min_median_cutoff$married_bin),
+                       levels = levels(combined_min_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(combined_min_median_cutoff$medlev_bin),
+                       levels = levels(combined_min_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_temp <- predict(model_temp, newdata = pred_data_temp, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_temp$pred <- pred_temp$fit
+pred_data_temp$ci_lower <- pred_temp$fit - 1.96 * pred_temp$se.fit
+pred_data_temp$ci_upper <- pred_temp$fit + 1.96 * pred_temp$se.fit
+
+# Plot using actual LMM predictions + confidence ribbon
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Mean.Awakening..mins.)) +
+  geom_ribbon(data = pred_data_temp,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "grey50", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_temp, aes(x = avg_min_temp, y = pred),
+            color = "black", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "A.  Effect of T2M on Mean Awakening Minutes",
+    x = "Minimum T2M (°C)",
+    y = "Mean Awakening Minutes"
+  ) +
+  # annotate("text",
+  #          x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.2,
+  #          y = max(combined_min_median_cutoff$Mean.Awakening..mins., na.rm = TRUE) - 5,
+  #          label = paste("Slope =", slope_temp,
+  #                        "\nP =", p_value_temp,
+  #                        "\nR² =", r_squared_temp,
+  #                        "\nN =", n_temp),
+  #          hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.45),
+    plot.subtitle = element_text(hjust = 0.45),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+## Stratified models and plots  ----
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE)
+ylim_shared <- range(combined_min_median_cutoff$Mean.Awakening..mins., na.rm = TRUE)
+
+
+## BELOW MEDIAN DELTA GROUP ---- 
+
+model_below <- lmer(Mean.Awakening..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                 data = low_min_temp_median_cutoff)
+
+summary_below <- summary(model_below)
+
+slope_below <- round(fixef(model_below)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_below <- signif(summary_below$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_below <- ifelse(p_value_below < 0.001, "<0.001", p_value_below)
+
+r2_vals <- performance::r2(model_below)
+r_squared_below <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_below <- nobs(model_below)
+
+
+# Generate prediction grid for below median group
+pred_data_below <- data.frame(
+  avg_min_temp = seq(min(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                max(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(low_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(low_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(low_min_temp_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(low_min_temp_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(low_min_temp_median_cutoff$married_bin),
+                       levels = levels(low_min_temp_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(low_min_temp_median_cutoff$medlev_bin),
+                       levels = levels(low_min_temp_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_below <- predict(model_below, newdata = pred_data_below, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_below$pred <- pred_below$fit
+pred_data_below$ci_lower <- pred_below$fit - 1.96 * pred_below$se.fit
+pred_data_below$ci_upper <- pred_below$fit + 1.96 * pred_below$se.fit
+
+# Plot
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Mean.Awakening..mins.)) +
+  geom_ribbon(data = pred_data_below,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "#1f77b4", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_below, aes(x = avg_min_temp, y = pred),
+            color = "#1f77b4", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "B.  Below Median Delta",
+    x = "Minimum T2M (°C)",
+    y = "Mean Awakening Minutes"
+  ) +
+  # annotate("text",
+  #          x = min(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.1,
+  #          y = max(low_min_temp_median_cutoff$Mean.Awakening..mins., na.rm = TRUE) + 1,
+  #          label = paste("Slope =", slope_below,
+  #                        "\nP =", p_value_below,
+  #                        "\nR² =", r_squared_below,
+  #                        "\nN =", n_below),
+  #          hjust = 0, vjust = 0.25, size = 4) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+model_above <- lmer(Mean.Awakening..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                 data = high_min_temp_median_cutoff)
+
+summary_above <- summary(model_above)
+
+slope_above <- round(fixef(model_above)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_above <- signif(summary_above$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_above <- ifelse(p_value_above < 0.001, "<0.001", p_value_above)
+
+r2_vals <- performance::r2(model_above)
+r_squared_above <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_above <- nobs(model_above)
+
+# Prediction grid
+pred_data_above <- data.frame(
+  avg_min_temp = seq(min(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                max(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(high_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(high_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(high_min_temp_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(high_min_temp_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(high_min_temp_median_cutoff$married_bin),
+                       levels = levels(high_min_temp_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(high_min_temp_median_cutoff$medlev_bin),
+                       levels = levels(high_min_temp_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_above <- predict(model_above, newdata = pred_data_above, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_above$pred <- pred_above$fit
+pred_data_above$ci_lower <- pred_above$fit - 1.96 * pred_above$se.fit
+pred_data_above$ci_upper <- pred_above$fit + 1.96 * pred_above$se.fit
+
+# Plot
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Mean.Awakening..mins.)) +
+  geom_ribbon(data = pred_data_above,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "#ff7f0e", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_above, aes(x = avg_min_temp, y = pred),
+            color = "#ff7f0e", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "C.  Above Median Delta",
+    x = "Minimum T2M (°C)",
+    y = "Mean Awakening Minutes"
+  ) +
+  # annotate("text",
+  #          x = min(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE) - 1.5,
+  #          y = max(high_min_temp_median_cutoff$Mean.Awakening..mins., na.rm = TRUE) - 5,
+  #          label = paste("Slope =", slope_above,
+  #                        "\nP =", p_value_above,
+  #                        "\nR² =", r_squared_above,
+  #                        "\nN =", n_above),
+  #          hjust = 0, vjust = 1, size = 4) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+# 1) Remove per-plot big titles; keep short labels on B/C
+plot_temp  <- plot_temp  + labs(title = NULL)
+plot_below <- plot_below + labs(title = "Below-Median Delta")
+plot_above <- plot_above + labs(title = "Above-Median Delta")
+
+# Build with-points version
+plot_temp_pts  <- plot_temp  + geom_point(alpha = 0.5,  size = 2,   color = "black")
+plot_below_pts <- plot_below + geom_point(alpha = 0.65, size = 1.8, color = "#1f77b4")
+plot_above_pts <- plot_above + geom_point(alpha = 0.65, size = 1.8, color = "#ff7f0e")
+
+bottom_row_pts <- plot_below_pts + plot_above_pts + plot_layout(ncol = 2)
+
+final_plot_with_pts <- (plot_temp_pts / bottom_row_pts) +
+  plot_annotation(
+    tag_levels = "A",
+    tag_suffix = ".",
+    theme = theme(plot.tag = element_text(face = "bold", size = 14))
+  )
+
+final_plot_with_pts
+
+# Save PNG (for HTML)
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_mean_awakening_minutes_highres.png"),
+  plot = final_plot_with_pts,
+  width = 12, height = 10, units = "in", dpi = 600, bg = "white"
+)
+
+# Save PDF
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_mean_awakening_minutes_with_points.pdf"),
+  plot = final_plot_with_pts,
+  width = 12, height = 10, units = "in", bg = "white"
+)
+
+## get p value for interaction for caption
+model_interaction <- lmer(
+  Mean.Awakening..mins. ~ avg_min_temp * group +
+    age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid),
+  data = combined_min_median_cutoff
+)
+
+summary(model_interaction)
+
+interact_stats <- extract_lmer_stats(model_interaction, "avg_min_temp:groupBelow Median")
+
+full_stats  <- extract_lmer_stats(model_temp,  "avg_min_temp")
+below_stats <- extract_lmer_stats(model_below, "avg_min_temp")
+above_stats <- extract_lmer_stats(model_above, "avg_min_temp")
+
+print_stats_table("Mean Awakening Minutes", full_stats, below_stats, above_stats, interact_stats)
+
+```
+
+
+### Sleep Onset Latency 
+
+Time it takes to fall asleep, from the moment a participant turns off the lights or goes to bed, until they enter any stage of sleep
+
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+
+## Temp vs sleep onset latency top plot ----
+model_temp <- lmer(Sleep.Onset.Latency..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                   data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(fixef(model_temp)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_temp <- signif(summary_temp$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_temp <- ifelse(p_value_temp < 0.001, "<0.001", p_value_temp)
+
+r2_vals <- performance::r2(model_temp)
+r_squared_temp <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_temp <- nobs(model_temp)
+
+## helper function to calc mode
+Mode <- function(x) {
+  ux <- na.omit(x)
+  ux <- ux[!is.na(ux)]
+  tab <- table(ux)
+  names(tab)[which.max(tab)]
+}
+
+# Create prediction grid for top plot
+pred_data_temp <- data.frame(
+  avg_min_temp = seq(min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     max(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     length.out = 100),
+  age_at_start = mean(combined_min_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(combined_min_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(combined_min_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(combined_min_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(combined_min_median_cutoff$married_bin),
+                       levels = levels(combined_min_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(combined_min_median_cutoff$medlev_bin),
+                       levels = levels(combined_min_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_temp <- predict(model_temp, newdata = pred_data_temp, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_temp$pred <- pred_temp$fit
+pred_data_temp$ci_lower <- pred_temp$fit - 1.96 * pred_temp$se.fit
+pred_data_temp$ci_upper <- pred_temp$fit + 1.96 * pred_temp$se.fit
+
+# Plot using actual LMM predictions + confidence ribbon
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Sleep.Onset.Latency..mins.)) +
+  geom_ribbon(data = pred_data_temp,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "grey50", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_temp, aes(x = avg_min_temp, y = pred),
+            color = "black", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "A.  Effect of T2M on Sleep Onset Latency Minutes",
+    x = "Minimum T2M (°C)",
+    y = "Sleep Onset Latency Minutes"
+  ) +
+  # annotate("text",
+  #          x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.2,
+  #          y = max(combined_min_median_cutoff$Sleep.Onset.Latency..mins., na.rm = TRUE) - 30,
+  #          label = paste("Slope =", slope_temp,
+  #                        "\nP =", p_value_temp,
+  #                        "\nR² =", r_squared_temp,
+  #                        "\nN =", n_temp),
+  #          hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.45),
+    plot.subtitle = element_text(hjust = 0.45),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+## Stratified models and plots  ----
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE)
+ylim_shared <- range(combined_min_median_cutoff$Sleep.Onset.Latency..mins., na.rm = TRUE)
+
+
+## BELOW MEDIAN DELTA GROUP ---- 
+
+model_below <- lmer(Sleep.Onset.Latency..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                 data = low_min_temp_median_cutoff)
+
+summary_below <- summary(model_below)
+
+slope_below <- round(fixef(model_below)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_below <- signif(summary_below$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_below <- ifelse(p_value_below < 0.001, "<0.001", p_value_below)
+
+r2_vals <- performance::r2(model_below)
+r_squared_below <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_below <- nobs(model_below)
+
+
+# Generate prediction grid for below median group
+pred_data_below <- data.frame(
+  avg_min_temp = seq(min(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                max(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(low_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(low_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(low_min_temp_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(low_min_temp_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(low_min_temp_median_cutoff$married_bin),
+                       levels = levels(low_min_temp_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(low_min_temp_median_cutoff$medlev_bin),
+                       levels = levels(low_min_temp_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_below <- predict(model_below, newdata = pred_data_below, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_below$pred <- pred_below$fit
+pred_data_below$ci_lower <- pred_below$fit - 1.96 * pred_below$se.fit
+pred_data_below$ci_upper <- pred_below$fit + 1.96 * pred_below$se.fit
+
+# Plot
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Sleep.Onset.Latency..mins.)) +
+  geom_ribbon(data = pred_data_below,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "#1f77b4", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_below, aes(x = avg_min_temp, y = pred),
+            color = "#1f77b4", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "B.  Below Median Delta",
+    x = "Minimum T2M (°C)",
+    y = "Sleep Onset Latency Minutes"
+  ) +
+  # annotate("text",
+  #          x = min(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.5,
+  #          y = max(low_min_temp_median_cutoff$Sleep.Onset.Latency..mins., na.rm = TRUE) - 40,
+  #          label = paste("Slope =", slope_below,
+  #                        "\nP =", p_value_below,
+  #                        "\nR² =", r_squared_below,
+  #                        "\nN =", n_below),
+  #          hjust = 0, vjust = 0.25, size = 4) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+model_above <- lmer(Sleep.Onset.Latency..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                 data = high_min_temp_median_cutoff)
+
+summary_above <- summary(model_above)
+
+slope_above <- round(fixef(model_above)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_above <- signif(summary_above$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_above <- ifelse(p_value_above < 0.001, "<0.001", p_value_above)
+
+r2_vals <- performance::r2(model_above)
+r_squared_above <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_above <- nobs(model_above)
+
+# Prediction grid
+pred_data_above <- data.frame(
+  avg_min_temp = seq(min(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                max(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(high_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(high_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(high_min_temp_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(high_min_temp_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(high_min_temp_median_cutoff$married_bin),
+                       levels = levels(high_min_temp_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(high_min_temp_median_cutoff$medlev_bin),
+                       levels = levels(high_min_temp_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_above <- predict(model_above, newdata = pred_data_above, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_above$pred <- pred_above$fit
+pred_data_above$ci_lower <- pred_above$fit - 1.96 * pred_above$se.fit
+pred_data_above$ci_upper <- pred_above$fit + 1.96 * pred_above$se.fit
+
+# Plot
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Sleep.Onset.Latency..mins.)) +
+  geom_ribbon(data = pred_data_above,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "#ff7f0e", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_above, aes(x = avg_min_temp, y = pred),
+            color = "#ff7f0e", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "C.  Above Median Delta",
+    x = "Minimum T2M (°C)",
+    y = "Sleep Onset Latency Minutes"
+  ) +
+  # annotate("text",
+  #          x = min(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE) - 1.5,
+  #          y = max(high_min_temp_median_cutoff$Sleep.Onset.Latency..mins., na.rm = TRUE) + 5,
+  #          label = paste("Slope =", slope_above,
+  #                        "\nP =", p_value_above,
+  #                        "\nR² =", r_squared_above,
+  #                        "\nN =", n_above),
+  #          hjust = 0, vjust = 1, size = 4) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+# 1) Remove per-plot big titles; keep short labels on B/C
+plot_temp  <- plot_temp  + labs(title = NULL)
+plot_below <- plot_below + labs(title = "Below-Median Delta")
+plot_above <- plot_above + labs(title = "Above-Median Delta")
+
+# Build with-points version
+plot_temp_pts  <- plot_temp  + geom_point(alpha = 0.5,  size = 2,   color = "black")
+plot_below_pts <- plot_below + geom_point(alpha = 0.65, size = 1.8, color = "#1f77b4")
+plot_above_pts <- plot_above + geom_point(alpha = 0.65, size = 1.8, color = "#ff7f0e")
+
+bottom_row_pts <- plot_below_pts + plot_above_pts + plot_layout(ncol = 2)
+
+final_plot_with_pts <- (plot_temp_pts / bottom_row_pts) +
+  plot_annotation(
+    tag_levels = "A",
+    tag_suffix = ".",
+    theme = theme(plot.tag = element_text(face = "bold", size = 14))
+  )
+
+final_plot_with_pts
+
+# Save PNG (for HTML)
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_sleep_onset_latency_minutes_highres.png"),
+  plot = final_plot_with_pts,
+  width = 12, height = 10, units = "in", dpi = 600, bg = "white"
+)
+
+# Save PDF
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_sleep_onset_latency_minutes_with_points.pdf"),
+  plot = final_plot_with_pts,
+  width = 12, height = 10, units = "in", bg = "white"
+)
+
+## get p value for interaction for caption
+model_interaction <- lmer(
+  Sleep.Onset.Latency..mins. ~ avg_min_temp * group +
+    age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid),
+  data = combined_min_median_cutoff
+)
+
+summary(model_interaction)
+
+interact_stats <- extract_lmer_stats(model_interaction, "avg_min_temp:groupBelow Median")
+
+full_stats  <- extract_lmer_stats(model_temp,  "avg_min_temp")
+below_stats <- extract_lmer_stats(model_below, "avg_min_temp")
+above_stats <- extract_lmer_stats(model_above, "avg_min_temp")
+
+print_stats_table("Sleep Onset Latency (mins)", full_stats, below_stats, above_stats, interact_stats)
+
+```
+
+
+
+### Wake Onset to Offset 
+
+Time spent awake after sleep onset. So time spent awake during the night until final awakening.
+
+
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+
+## Temp vs wake onset to offset top plot ----
+model_temp <- lmer(Wake.Onset.to.Offset..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                   data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(fixef(model_temp)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_temp <- signif(summary_temp$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_temp <- ifelse(p_value_temp < 0.001, "<0.001", p_value_temp)
+
+r2_vals <- performance::r2(model_temp)
+r_squared_temp <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_temp <- nobs(model_temp)
+
+## helper function to calc mode
+Mode <- function(x) {
+  ux <- na.omit(x)
+  ux <- ux[!is.na(ux)]
+  tab <- table(ux)
+  names(tab)[which.max(tab)]
+}
+
+# Create prediction grid for top plot
+pred_data_temp <- data.frame(
+  avg_min_temp = seq(min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     max(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     length.out = 100),
+  age_at_start = mean(combined_min_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(combined_min_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(combined_min_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(combined_min_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(combined_min_median_cutoff$married_bin),
+                       levels = levels(combined_min_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(combined_min_median_cutoff$medlev_bin),
+                       levels = levels(combined_min_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_temp <- predict(model_temp, newdata = pred_data_temp, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_temp$pred <- pred_temp$fit
+pred_data_temp$ci_lower <- pred_temp$fit - 1.96 * pred_temp$se.fit
+pred_data_temp$ci_upper <- pred_temp$fit + 1.96 * pred_temp$se.fit
+
+# Plot using actual LMM predictions + confidence ribbon
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Wake.Onset.to.Offset..mins.)) +
+  geom_ribbon(data = pred_data_temp,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "grey50", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_temp, aes(x = avg_min_temp, y = pred),
+            color = "black", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "A.  Effect of T2M on Wake Onset to Offset Minutes",
+    x = "Minimum T2M (°C)",
+    y = "Wake Onset to Offset Minutes"
+  ) +
+  # annotate("text",
+  #          x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.2,
+  #          y = max(combined_min_median_cutoff$Wake.Onset.to.Offset..mins., na.rm = TRUE) - 50,
+  #          label = paste("Slope =", slope_temp,
+  #                        "\nP =", p_value_temp,
+  #                        "\nR² =", r_squared_temp,
+  #                        "\nN =", n_temp),
+  #          hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.45),
+    plot.subtitle = element_text(hjust = 0.45),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+## Stratified models and plots  ----
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE)
+ylim_shared <- range(combined_min_median_cutoff$Wake.Onset.to.Offset..mins., na.rm = TRUE)
+
+
+## BELOW MEDIAN DELTA GROUP ---- 
+
+model_below <- lmer(Wake.Onset.to.Offset..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                 data = low_min_temp_median_cutoff)
+
+summary_below <- summary(model_below)
+
+slope_below <- round(fixef(model_below)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_below <- signif(summary_below$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_below <- ifelse(p_value_below < 0.001, "<0.001", p_value_below)
+
+r2_vals <- performance::r2(model_below)
+r_squared_below <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_below <- nobs(model_below)
+
+
+# Generate prediction grid for below median group
+pred_data_below <- data.frame(
+  avg_min_temp = seq(min(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                max(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(low_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(low_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(low_min_temp_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(low_min_temp_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(low_min_temp_median_cutoff$married_bin),
+                       levels = levels(low_min_temp_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(low_min_temp_median_cutoff$medlev_bin),
+                       levels = levels(low_min_temp_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_below <- predict(model_below, newdata = pred_data_below, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_below$pred <- pred_below$fit
+pred_data_below$ci_lower <- pred_below$fit - 1.96 * pred_below$se.fit
+pred_data_below$ci_upper <- pred_below$fit + 1.96 * pred_below$se.fit
+
+# Plot
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Wake.Onset.to.Offset..mins.)) +
+  geom_ribbon(data = pred_data_below,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "#1f77b4", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_below, aes(x = avg_min_temp, y = pred),
+            color = "#1f77b4", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "B.  Below Median Delta",
+    x = "Minimum T2M (°C)",
+    y = "Wake Onset to Offset Minutes"
+  ) +
+  # annotate("text",
+  #          x = min(low_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.1,
+  #          y = max(low_min_temp_median_cutoff$Wake.Onset.to.Offset..mins., na.rm = TRUE) - 0,
+  #          label = paste("Slope =", slope_below,
+  #                        "\nP =", p_value_below,
+  #                        "\nR² =", r_squared_below,
+  #                        "\nN =", n_below),
+  #          hjust = 0, vjust = 0.25, size = 4) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+model_above <- lmer(Wake.Onset.to.Offset..mins. ~ avg_min_temp + age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid), 
+                 data = high_min_temp_median_cutoff)
+
+summary_above <- summary(model_above)
+
+slope_above <- round(fixef(model_above)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_above <- signif(summary_above$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_above <- ifelse(p_value_above < 0.001, "<0.001", p_value_above)
+
+r2_vals <- performance::r2(model_above)
+r_squared_above <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_above <- nobs(model_above)
+
+# Prediction grid
+pred_data_above <- data.frame(
+  avg_min_temp = seq(min(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                max(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(high_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(high_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(high_min_temp_median_cutoff$ses, na.rm = TRUE),
+  pregchn     = mean(high_min_temp_median_cutoff$pregchn, na.rm = TRUE),
+  married_bin = factor(Mode(high_min_temp_median_cutoff$married_bin),
+                       levels = levels(high_min_temp_median_cutoff$married_bin)),
+  medlev_bin  = factor(Mode(high_min_temp_median_cutoff$medlev_bin),
+                       levels = levels(high_min_temp_median_cutoff$medlev_bin)),
+  mstudyid    = NA # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_above <- predict(model_above, newdata = pred_data_above, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_above$pred <- pred_above$fit
+pred_data_above$ci_lower <- pred_above$fit - 1.96 * pred_above$se.fit
+pred_data_above$ci_upper <- pred_above$fit + 1.96 * pred_above$se.fit
+
+# Plot
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Wake.Onset.to.Offset..mins.)) +
+  geom_ribbon(data = pred_data_above,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "#ff7f0e", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_above, aes(x = avg_min_temp, y = pred),
+            color = "#ff7f0e", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "C.  Above Median Delta",
+    x = "Minimum T2M (°C)",
+    y = "Wake Onset to Offset Minutes"
+  ) +
+  # annotate("text",
+  #          x = min(high_min_temp_median_cutoff$avg_min_temp, na.rm = TRUE) - 1.5,
+  #          y = max(high_min_temp_median_cutoff$Wake.Onset.to.Offset..mins., na.rm = TRUE) - 60,
+  #          label = paste("Slope =", slope_above,
+  #                        "\nP =", p_value_above,
+  #                        "\nR² =", r_squared_above,
+  #                        "\nN =", n_above),
+  #          hjust = 0, vjust = 1, size = 4) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.title = element_text(size = 16, face = "plain"),
+    axis.text  = element_text(size = 14),
+    plot.tag   = element_text(size = 16, face = "bold")  
+  )
+
+
+
+
+
+# 1) Remove per-plot big titles; keep short labels on B/C
+plot_temp  <- plot_temp  + labs(title = NULL)
+plot_below <- plot_below + labs(title = "Below-Median Delta")
+plot_above <- plot_above + labs(title = "Above-Median Delta")
+
+# Build with-points version
+plot_temp_pts  <- plot_temp  + geom_point(alpha = 0.5,  size = 2,   color = "black")
+plot_below_pts <- plot_below + geom_point(alpha = 0.65, size = 1.8, color = "#1f77b4")
+plot_above_pts <- plot_above + geom_point(alpha = 0.65, size = 1.8, color = "#ff7f0e")
+
+bottom_row_pts <- plot_below_pts + plot_above_pts + plot_layout(ncol = 2)
+
+final_plot_with_pts <- (plot_temp_pts / bottom_row_pts) +
+  plot_annotation(
+    tag_levels = "A",
+    tag_suffix = ".",
+    theme = theme(plot.tag = element_text(face = "bold", size = 14))
+  )
+
+final_plot_with_pts
+
+# Save PNG (for HTML)
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_wake_onset_offset_minutes_highres.png"),
+  plot = final_plot_with_pts,
+  width = 12, height = 10, units = "in", dpi = 600, bg = "white"
+)
+
+# Save PDF
+ggsave(
+  filename = here("2_actigraphy_paper", "sensitivity_tables_and_figures", "t2m_wake_onset_offset_minutes_with_points.pdf"),
+  plot = final_plot_with_pts,
+  width = 12, height = 10, units = "in", bg = "white"
+)
+
+full_stats  <- extract_lmer_stats(model_temp,  "avg_min_temp")
+below_stats <- extract_lmer_stats(model_below, "avg_min_temp")
+above_stats <- extract_lmer_stats(model_above, "avg_min_temp")
+
+## get p value for interaction for caption
+model_interaction <- lmer(
+  Wake.Onset.to.Offset..mins. ~ avg_min_temp * group +
+    age_at_start + bmi + ses + pregchn + married_bin + medlev_bin + (1 | mstudyid),
+  data = combined_min_median_cutoff
+)
+
+summary(model_interaction)
+
+interact_stats <- extract_lmer_stats(model_interaction, "avg_min_temp:groupBelow Median")
+
+print_stats_table("Wake Onset to Offset (mins)", full_stats, below_stats, above_stats, interact_stats)
+
+```
+

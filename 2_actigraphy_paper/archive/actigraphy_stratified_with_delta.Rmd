@@ -1,0 +1,1559 @@
+---
+title: "Stratified Results for Sleep and Heat with Delta"
+output: 
+  html_document:
+    toc: true
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## Load in the packages 
+library(here)
+library(tidyverse)
+library(stargazer)
+library(forcats) # For reordering factor levels
+library(lubridate)
+library(broom)
+library(gt)
+library(flexplot)
+library(rlang)
+library(patchwork)
+library(mgcv) # for GAMs
+library(gratia)
+library(lmtest)
+library(sandwich)
+
+library(lme4)
+library(lmerTest) # for p-values
+```
+
+# Introduction
+
+This analysis explores how nighttime heat and overnight cooling affect three key sleep outcomes: total sleep time, sleep efficiency (sleep percent), and minutes awake during the night (wake time). All models adjust for participant age, socioeconomic status (SES), and body mass index (BMI).
+
+To improve interpretability, overnight cooling (delta) was centered at its sample mean in all models. This allows the estimated effects of delta to be interpreted relative to the average amount of cooling experienced across the sample.
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## Data Preparation ---- 
+
+# ACTIGRAPHY DATA ----
+source(here("data_cleaning", "clean_actigraphy_data.R")) #combines actigraphy data to one dataset with column indicating what study participant was in
+# actigraphy_simple_full is dataset of interest
+
+# show first rows of data of actigraphy_simple_full
+# head(actigraphy_simple_full)
+
+
+# WEATHER DATA ----
+
+# load in weather data for period of interest
+era5 <- read_csv(here("data", "GRAPHS-ERA5-CHIRPS", "GRAPHS-ERA5-Heatstress-Tw-1991missing.csv")) %>%
+  filter(date > as.Date("2013-01-01")) %>%
+  mutate(community = case_when(community == "AKORA/AT" ~ "AKORA",
+                               TRUE ~ community))
+
+WBGT_daily_max <- era5 %>%
+  dplyr::select(community, date, max_wbgt) %>%  # select relevant columns
+  filter(date > as.Date("2018-01-01"),
+         date < as.Date("2022-12-31"))
+
+WBGT_daily_min <- era5 %>%
+  dplyr::select(community, date, min_wbgt) %>%  # select relevant columns
+  filter(date > as.Date("2018-01-01"),
+         date < as.Date("2022-12-31"))# select relevant columns
+
+
+# COVARIATES ----
+
+graphs_covariates <- read_csv("/Users/lewiswhite/CHAP_columbia/Wellcome_Trust_MH/data/alldata_clean_for_bw_19May08.csv") %>%
+  select(mstudyid, 
+         pregchn, # total number of lifetime pregancies 
+         dob,
+         medlev,  # educational level of mother
+         married,
+         ses,
+         asset_index,
+         is_poor,
+         bmi)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+actigraphy_with_temp <- actigraphy_simple_full %>%
+  rowwise() %>%  # Process each row individually
+  
+  # Calculate average temperatures (daily min and max) over study period
+  mutate(
+    avg_max_temp = WBGT_daily_max %>%
+      filter(
+        community == community,  # Match the community
+        date >= Start.Date & date <= End.Date  # Filter by date range
+      ) %>%
+      summarise(mean_temp = mean(max_wbgt, na.rm = TRUE)) %>%  # Calculate mean temperature between the start date and end date (for just one night study, this would be a two day average)
+      pull(mean_temp)  # Extract the mean value
+  ) %>% 
+  mutate(
+    avg_min_temp = WBGT_daily_min %>%
+      filter(
+        community == community,  # Match the community
+        date >= Start.Date & date <= End.Date  # Filter by date range
+      ) %>%
+      summarise(mean_temp = mean(min_wbgt, na.rm = TRUE)) %>%  # Calculate mean temperature between the start date and end date (for just one night study, this would be a two day average)
+      pull(mean_temp)) %>% # Extract the mean value
+  ungroup() %>% # Remove row-wise grouping 
+  filter(!is.na(avg_max_temp)) %>% # remove NA community or participants where no temp data for community
+
+  # add in temperature delta calculations ----
+  mutate(temp_delta = avg_max_temp - avg_min_temp, # difference in average max/min temp over sleep study
+         
+         high_max = avg_max_temp > median(avg_max_temp, na.rm = TRUE), #max temp for participant  is above average from study
+         
+         high_max_q3 = avg_max_temp > quantile(avg_max_temp, probs = 0.75, na.rm = TRUE), # max temp for part is above 3rd quartile
+         
+         high_min = avg_min_temp > median(avg_min_temp, na.rm = TRUE), #min temp for participant  is above average from study
+         
+         high_min_q3 = avg_min_temp > quantile(avg_min_temp, probs = 0.75, na.rm = TRUE), # max temp for part is above 3rd quartile
+         
+         delta_c = scale(temp_delta, center = TRUE, scale = FALSE), # center the delta so regression compares to average delta
+         
+         max_c = scale(avg_max_temp, center = TRUE, scale = FALSE), # center max temp so regression compares to average max temp
+         
+         min_c = scale(avg_min_temp, center = TRUE, scale = FALSE)) %>% # center min temp so regression compares to average max temp
+  
+  # add in the covariates ----
+  left_join(graphs_covariates) %>%
+  mutate(dob = lubridate::mdy(dob),
+         Start.Date = lubridate::ymd(Start.Date)) %>%
+  
+  # calculate age based on data of birth and survey time
+  mutate(age_at_start = time_length(interval(dob, Start.Date), unit = "years"))
+
+# hist(actigraphy_with_temp$avg_max_temp)
+# hist(actigraphy_with_temp$avg_min_temp)
+# hist(actigraphy_with_temp$max_c)
+# hist(actigraphy_with_temp$min_c)
+# hist(actigraphy_with_temp$delta_c)
+
+
+# Stratify data based on median min temp
+min_temp_median_cutoff <- quantile(actigraphy_with_temp$avg_min_temp, 0.5, na.rm = TRUE)
+
+low_min_temp_median_cutoff <- actigraphy_with_temp %>%
+  filter(avg_min_temp <= min_temp_median_cutoff)
+
+high_min_temp_median_cutoff <- actigraphy_with_temp %>%
+  filter(avg_min_temp > min_temp_median_cutoff)
+
+
+# Add group label column
+low_min_temp_median_cutoff$group <- "Below Median"
+high_min_temp_median_cutoff$group <- "Above Median"
+
+#combine data with label
+combined_min_median_cutoff <- bind_rows(low_min_temp_median_cutoff, high_min_temp_median_cutoff)
+
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+## CREATE FUNCTION THAT PLOTS REGRESSION, RESIDUAL PLOT, AND QQ PLOT ----
+perform_regression_diagnostics <- function(data, formula, plot_title = "Regression Plot") {
+  # Fit model
+  model <- lm(formula = formula, data = data)
+
+  # Extract tidy model stats
+  model_tidy <- broom::tidy(model)
+  slope <- round(model_tidy$estimate[2], 3)
+  p_val <- signif(model_tidy$p.value[2], 3)
+
+  # Extract outcome (lhs) and predictor (rhs)
+  outcome_expr <- formula[[2]]
+  predictor_expr <- formula[[3]]
+
+  # Evaluate outcome/predictor in context of data for plotting
+  outcome_vals <- eval(outcome_expr, data)
+  predictor_vals <- eval(predictor_expr, data)
+
+  # Create plotting dataframe
+  plot_df <- data.frame(
+    predictor = predictor_vals,
+    outcome = outcome_vals,
+    resids = resid(model)
+  )
+
+  # Regression plot
+  reg_plot <- ggplot(plot_df, aes(x = predictor, y = outcome)) +
+    geom_point() +
+    geom_smooth(method = "lm") +
+    theme_minimal() +
+    labs(
+      title = plot_title,
+      subtitle = paste0("Slope: ", slope, ", p = ", p_val),
+      x = deparse(predictor_expr),
+      y = deparse(outcome_expr)
+    )
+
+  # Residual plot
+  resid_plot <- ggplot(plot_df, aes(x = predictor, y = resids)) +
+  geom_point() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  theme_minimal() +
+  labs(title = "Residuals vs. Average Max Temp", x = "Average Max Temp", y = "Residual")
+
+
+  # QQ plot
+  qq_plot <- ggplot(plot_df, aes(sample = resids)) +
+    stat_qq() +
+    stat_qq_line(color = "blue") +
+    theme_minimal() +
+    labs(title = "QQ Plot of Residuals", x = "Theoretical Quantiles", y = "Sample Quantiles")
+
+
+  # Patchwork layout
+  combined_plot <- reg_plot / (resid_plot | qq_plot)
+  print(combined_plot)
+
+  # Return model invisibly
+  invisible(model)
+}
+```
+
+
+# Participant Characteristics and Variable Distributions
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+library(dplyr)
+library(knitr)
+library(kableExtra)
+
+# Create your summary object
+summary_stats <- combined_min_median_cutoff %>%
+  summarise(
+    age = sprintf("%.1f (%.1f)", mean(age_at_start), sd(age_at_start)),
+    bmi = sprintf("%.1f (%.1f)", mean(bmi, na.rm = TRUE), sd(bmi, na.rm = TRUE)),
+    ses = sprintf("%.2f (%.2f)", mean(ses, na.rm = TRUE), sd(ses, na.rm = TRUE)),
+    sleep_time = sprintf("%.1f (%.1f)", mean(Sleep.Time..mins.), sd(Sleep.Time..mins.)),
+    min_wbgt = sprintf("%.1f (%.1f)", mean(avg_min_temp), sd(avg_min_temp)),
+    max_wbgt = sprintf("%.1f (%.1f)", mean(avg_max_temp), sd(avg_max_temp)),
+    delta = sprintf("%.1f (%.1f)", mean(temp_delta), sd(temp_delta))
+  )
+
+# Convert to long table format
+table1 <- tibble::tibble(
+  `Characteristic` = c(
+    "Age (years)",
+    "BMI (kg/m²)",
+    "SES (1–5)",
+    "Total sleep time (mins)",
+    "Minimum WBGT (°C)",
+    "Maximum WBGT (°C)",
+    "Delta (Max - Min WBGT, °C)"
+  ),
+  `Mean (SD)` = as.character(summary_stats[1, ])
+)
+
+# Create and display the table with footnote
+table1 %>%
+  kable(
+    format = "html",  # or "latex" for PDF output
+    caption = "<strong><span style='color: black;'>Table 1. Participant and Exposure Characteristics</span></strong>",
+    align = "l"
+  ) %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = F) %>%
+  kable_styling(font_size = 16) %>% # adjust font size
+  footnote(
+  general = "<span style='font-size: 80%'>For SES, higher values indicate lower poverty (1 = most poor, 5 = least poor).</span>",
+  general_title = "",
+  footnote_as_chunk = TRUE,
+  escape = FALSE  # required to render HTML in footnote
+)
+
+
+
+library(gridExtra)
+
+# # Create a table grob
+# tg <- tableGrob(table1, rows = NULL)
+# 
+# # Save as high-res image
+# ggsave(
+#   filename = "table1_highres.png",
+#   plot = tg,
+#   width = 8,      # adjust as needed
+#   height = 5,
+#   units = "in",
+#   dpi = 600
+# )
+  
+```
+
+# Model Results
+
+## Sleep Duration
+
+### Total Sleep Time
+
+Total Sleep Time refers to the number of minutes a participant is asleep during the period they are in bed. This measure reflects the overall quantity of sleep and is a common indicator of sleep sufficiency.
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+
+## Temp vs TST top plot ----
+model_temp <- lmer(Sleep.Time..mins. ~ avg_min_temp + age_at_start + bmi + ses + (1 | mstudyid), 
+                   data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(fixef(model_temp)["avg_min_temp"], 2)
+
+# P-value for avg_min_temp
+p_value_temp <- signif(summary_temp$coefficients["avg_min_temp", "Pr(>|t|)"], 2)
+p_value_temp <- ifelse(p_value_temp < 0.001, "<0.001", p_value_temp)
+
+r2_vals <- performance::r2(model_temp)
+r_squared_temp <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_temp <- nrow(combined_min_median_cutoff)
+
+# Create prediction grid for top plot
+pred_data_temp <- data.frame(
+  avg_min_temp = seq(min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     max(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE),
+                     length.out = 100),
+  age_at_start = mean(combined_min_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(combined_min_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(combined_min_median_cutoff$ses, na.rm = TRUE),
+  mstudyid = NA   # random effect excluded for fixed-effect predictions
+)
+
+# Predictions with SE
+pred_temp <- predict(model_temp, newdata = pred_data_temp, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_temp$pred <- pred_temp$fit
+pred_data_temp$ci_lower <- pred_temp$fit - 1.96 * pred_temp$se.fit
+pred_data_temp$ci_upper <- pred_temp$fit + 1.96 * pred_temp$se.fit
+
+# Plot using actual LMM predictions + confidence ribbon
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Sleep.Time..mins.)) +
+  geom_point(alpha = 0.5, size = 2, color = "black") +
+  geom_ribbon(data = pred_data_temp,
+              aes(x = avg_min_temp, ymin = ci_lower, ymax = ci_upper),
+              fill = "grey50", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_temp, aes(x = avg_min_temp, y = pred),
+            color = "black", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "A.  Effect of WBGT on Total Sleep Time",
+    subtitle = "Higher Nighttime Temperatures Associated with Less Sleep",
+    x = "Minimum WBGT (°C)",
+    y = "Total Sleep Time (mins)"
+  ) +
+  annotate("text",
+           x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.2,
+           y = max(combined_min_median_cutoff$Sleep.Time..mins., na.rm = TRUE) - 300,
+           label = paste("Slope =", slope_temp,
+                         "\nP =", p_value_temp,
+                         "\nR² =", r_squared_temp,
+                         "\nN =", n_temp),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.45),
+    plot.subtitle = element_text(hjust = 0.45)
+  )
+
+
+
+
+
+
+
+
+
+## Stratified models and plots  ----
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$delta_c, na.rm = TRUE)
+ylim_shared <- range(combined_min_median_cutoff$Sleep.Time..mins., na.rm = TRUE)
+
+
+## BELOW MEDIAN GROUP ---- 
+
+model_below <- lmer(Sleep.Time..mins. ~ delta_c + age_at_start + bmi + ses + (1 | mstudyid), 
+                 data = low_min_temp_median_cutoff)
+
+summary_below <- summary(model_below)
+
+slope_below <- round(fixef(model_below)["delta_c"], 2)
+
+# P-value for avg_min_temp
+p_value_below <- signif(summary_below$coefficients["delta_c", "Pr(>|t|)"], 2)
+p_value_below <- ifelse(p_value_below < 0.001, "<0.001", p_value_below)
+
+r2_vals <- performance::r2(model_below)
+r_squared_below <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_below <- nrow(low_min_temp_median_cutoff)
+
+
+# Generate prediction grid for below median group
+pred_data_below <- data.frame(
+  delta_c = seq(min(low_min_temp_median_cutoff$delta_c, na.rm = TRUE),
+                max(low_min_temp_median_cutoff$delta_c, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(low_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(low_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(low_min_temp_median_cutoff$ses, na.rm = TRUE),
+  mstudyid = NA
+)
+
+# Predictions with SE
+pred_below <- predict(model_below, newdata = pred_data_below, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_below$pred <- pred_below$fit
+pred_data_below$ci_lower <- pred_below$fit - 1.96 * pred_below$se.fit
+pred_data_below$ci_upper <- pred_below$fit + 1.96 * pred_below$se.fit
+
+# Plot
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = Sleep.Time..mins.)) +
+  geom_point(alpha = 0.65, color = "#1f77b4") +
+  geom_ribbon(data = pred_data_below,
+              aes(x = delta_c, ymin = ci_lower, ymax = ci_upper),
+              fill = "#1f77b4", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_below, aes(x = delta_c, y = pred),
+            color = "#1f77b4", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "B.  Below Median Min Temp",
+    subtitle = "Little Effect of Cooling on Sleep Time",
+    x = "Centered Delta (Δ)",
+    y = "Total Sleep Time (mins)"
+  ) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(low_min_temp_median_cutoff$delta_c, na.rm = TRUE) + 0.1,
+           y = max(low_min_temp_median_cutoff$Sleep.Time..mins., na.rm = TRUE) - 350,
+           label = paste("Slope =", slope_below,
+                         "\nP =", p_value_below,
+                         "\nR² =", r_squared_below,
+                         "\nN =", n_below),
+           hjust = 0, vjust = 0.25, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5)
+  )
+
+
+
+
+
+model_above <- lmer(Sleep.Time..mins. ~ delta_c + age_at_start + bmi + ses + (1 | mstudyid), 
+                 data = high_min_temp_median_cutoff)
+
+summary_above <- summary(model_above)
+
+slope_above <- round(fixef(model_above)["delta_c"], 2)
+
+# P-value for avg_min_temp
+p_value_above <- signif(summary_above$coefficients["delta_c", "Pr(>|t|)"], 2)
+p_value_above <- ifelse(p_value_above < 0.001, "<0.001", p_value_above)
+
+r2_vals <- performance::r2(model_above)
+r_squared_above <- round(r2_vals$R2_marginal, 2)  # marginal R² for fixed effects only
+
+n_above <- nrow(high_min_temp_median_cutoff)
+
+# Prediction grid
+pred_data_above <- data.frame(
+  delta_c = seq(min(high_min_temp_median_cutoff$delta_c, na.rm = TRUE),
+                max(high_min_temp_median_cutoff$delta_c, na.rm = TRUE),
+                length.out = 100),
+  age_at_start = mean(high_min_temp_median_cutoff$age_at_start, na.rm = TRUE),
+  bmi = mean(high_min_temp_median_cutoff$bmi, na.rm = TRUE),
+  ses = mean(high_min_temp_median_cutoff$ses, na.rm = TRUE),
+  mstudyid = NA
+)
+
+# Predictions with SE
+pred_above <- predict(model_above, newdata = pred_data_above, re.form = NA, se.fit = TRUE)
+
+# Add predictions & CIs
+pred_data_above$pred <- pred_above$fit
+pred_data_above$ci_lower <- pred_above$fit - 1.96 * pred_above$se.fit
+pred_data_above$ci_upper <- pred_above$fit + 1.96 * pred_above$se.fit
+
+# Plot
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = Sleep.Time..mins.)) +
+  geom_point(alpha = 0.65, color = "#ff7f0e") +
+  geom_ribbon(data = pred_data_above,
+              aes(x = delta_c, ymin = ci_lower, ymax = ci_upper),
+              fill = "#ff7f0e", alpha = 0.15, inherit.aes = FALSE) +
+  geom_line(data = pred_data_above, aes(x = delta_c, y = pred),
+            color = "#ff7f0e", size = 1, inherit.aes = FALSE) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "C.  Above Median Min Temp",
+    subtitle = "Greater Cooling Linked to More Sleep",
+    x = "Centered Delta (Δ)",
+    y = "Total Sleep Time (mins)"
+  ) +
+  coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(high_min_temp_median_cutoff$delta_c, na.rm = TRUE) - 1.5,
+           y = max(high_min_temp_median_cutoff$Sleep.Time..mins., na.rm = TRUE) - 300,
+           label = paste("Slope =", slope_above,
+                         "\nP =", p_value_above,
+                         "\nR² =", r_squared_above,
+                         "\nN =", n_above),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5)
+  )
+
+
+
+## patchwork arrange plots 
+
+# Bottom row: patchwork of your two delta plots
+bottom_combined <- (plot_below + plot_above) +
+  plot_layout(ncol = 2) +
+  plot_annotation(
+    title = "Effect of Cooling (Delta) on Sleep by Min Temp Group",
+    theme = theme(
+      plot.title = element_text(size = 16, face = "bold", hjust = 0.5)
+    )
+  )
+
+# Combine top and bottom
+final_plot <- plot_temp / bottom_combined +
+  plot_annotation(
+  title = "Total Sleep Time and Wet Bulb Globe Temperature (WBGT)",
+  caption = "Lower plots shows effect of nighttime cooling (delta) stratified by minimum temperature group.",
+  theme = theme(
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+    plot.caption = element_text(size = 12, hjust = 0.5, margin = margin(t = 10))
+  )
+)
+
+final_plot
+
+
+
+# ggsave(
+#   filename = "final_plot_highres.png",
+#   plot = final_plot,
+#   width = 12,       # adjust as needed for poster
+#   height = 10,
+#   units = "in",
+#   dpi = 600,        # 300–600 is ideal for posters
+#   bg = "white"      # prevents transparent background if needed
+# )
+```
+
+**Key Results:**
+
+-   Without accounting for overnight cooling, each °C increase in minimum temperature is associated with nearly 17 fewer minutes of sleep per night.
+
+-   Among participants with below median nighttime temperatures, delta (overnight cooling compared to midday heat) has no significant effect on sleep (slope = −3.47, p = 0.54).
+
+-   Among those with above median nighttime temperatures, each °C of additional cooling is associated with approximately 35 more minutes of sleep (p = 0.015).
+
+Interpretation:
+
+When looking only at minimum temperature, warmer nights are significantly associated with shorter sleep duration. However, when we account for overnight cooling (delta), the relationship becomes more nuanced. Among participants experiencing cooler nights, variability in temperature across the night has no meaningful impact on sleep. But for those exposed to hotter than average nighttime temperatures, greater-than-average cooling is linked to substantially longer sleep duration. This suggests that cooling acts as a protective factor, but primarily in contexts of elevated nighttime heat.
+
+
+## Sleep Efficiency
+
+### Sleep Percent
+
+Sleep Percent represents the percentage of time spent asleep out of the total time spent in bed. It reflects how efficient the sleep is.
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+
+## Temp vs TST top plot ----
+model_temp <- lm(Sleep.Percent ~ avg_min_temp + age_at_start + bmi + ses, 
+                 data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(coef(summary_temp)["avg_min_temp", "Estimate"], 2)
+p_value_temp <- signif(coef(summary_temp)["avg_min_temp", "Pr(>|t|)"], 2)
+r_squared_temp <- round(summary_temp$r.squared, 2)
+n_temp <- nrow(combined_min_median_cutoff)
+
+
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Sleep.Percent)) +
+  geom_point(alpha = 0.5, size = 2, color = "black") +
+  geom_smooth(method = "lm", color = "black", se = TRUE, fill = "grey", alpha = 0.2) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Effect of Minimum Temperature",
+    x = "Minimum Temperature (°C)",
+    y = "Sleep Percent"
+  ) +
+  annotate("text",
+           x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.2,
+           y = max(combined_min_median_cutoff$Sleep.Percent, na.rm = TRUE) - 30,
+           label = paste("Slope =", slope_temp,
+                         "\nP =", p_value_temp,
+                         "\nR² =", r_squared_temp,
+                         "\nN =", n_temp),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.46)
+  )
+
+
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$delta_c, na.rm = TRUE)
+ylim_shared <- range(combined_min_median_cutoff$Sleep.Percent, na.rm = TRUE) 
+
+# Model for Below Median
+model_below <- lm(Sleep.Percent ~ delta_c + age_at_start + bmi + ses, data = low_min_temp_median_cutoff)
+summary_below <- summary(model_below)
+
+slope_below <- round(coef(summary_below)["delta_c", "Estimate"], 2)
+p_value_below <- signif(coef(summary_below)["delta_c", "Pr(>|t|)"], 2)
+r_squared_below <- round(summary_below$r.squared, 2)
+n_below <- nrow(low_min_temp_median_cutoff)
+
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = Sleep.Percent)) +
+  geom_point(alpha = 0.65, color = "#1f77b4") +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", color = "#1f77b4", alpha = 0.3) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Below Median Min Temp",
+    x = "Centered Delta (Δ)",
+    y = "Sleep Percent"
+  ) + coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(low_min_temp_median_cutoff$delta_c, na.rm = TRUE) + 0.1,
+           y = max(low_min_temp_median_cutoff$Sleep.Percent, na.rm = TRUE) - 50,
+           label = paste("Slope =", slope_below,
+                         "\nP =", p_value_below,
+                         "\nR² =", r_squared_below,
+                         "\nN =", n_below),
+           hjust = 0, vjust = 0.25, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+
+# Model for Above Median
+model_above <- lm(Sleep.Percent ~ delta_c + age_at_start + bmi + ses, data = high_min_temp_median_cutoff)
+summary_above <- summary(model_above)
+
+slope_above <- round(coef(summary_above)["delta_c", "Estimate"], 2)
+p_value_above <- signif(coef(summary_above)["delta_c", "Pr(>|t|)"], 2)
+r_squared_above <- round(summary_above$r.squared, 2)
+n_above <- nrow(high_min_temp_median_cutoff)
+
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = Sleep.Percent)) +
+  geom_point(alpha = 0.65, color = "#ff7f0e") +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", color = "#ff7f0e", alpha = 0.3) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Above Median Min Temp",
+    x = "Centered Delta (Δ)",
+    y = "Sleep Percent"
+  ) + coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(high_min_temp_median_cutoff$delta_c, na.rm = TRUE) - 1,
+           y = max(high_min_temp_median_cutoff$Sleep.Percent, na.rm = TRUE) - 10,
+           label = paste("Slope =", slope_above,
+                         "\nP =", p_value_above,
+                         "\nR² =", r_squared_above,
+                         "\nN =", n_above),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+
+## patchwork arrange plots 
+
+# Bottom row: patchwork of your two delta plots
+bottom_combined <- (plot_below + plot_above) +
+  plot_layout(ncol = 2) +
+  plot_annotation(
+    title = "Effect of Cooling (Delta) on Sleep Percent by Min Temp Group",
+    theme = theme(
+      plot.title = element_text(size = 16, face = "bold", hjust = 0.5)
+    )
+  )
+
+# Combine top and bottom
+final_plot <- plot_temp / bottom_combined +
+  plot_annotation(
+  title = "Sleep Percent and Temperature",
+  caption = "Lower plots shows effect of nighttime cooling (delta) stratified by minimum temperature group.",
+  theme = theme(
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+    plot.caption = element_text(size = 12, hjust = 0.5, margin = margin(t = 10))
+  )
+)
+
+final_plot
+```
+
+Key Results:
+
+-   Without accounting for overnight cooling, each °C increase in minimum temperature is associated with a 1.13 percentage point decrease in sleep efficiency (p = 0.031).
+
+-   Among participants with below-median nighttime temperatures, overnight cooling (delta) is weakly associated with increased sleep efficiency (slope = 1.40, p = 0.063).
+
+-   Among participants with above-median nighttime temperatures, delta has no significant effect, though the association remains positive (slope = 2.80, p = 0.105).
+
+Interpretation:
+
+Warmer nighttime temperatures are linked to lower sleep efficiency, meaning participants spend a smaller proportion of their time in bed actually asleep. Although the stratified models did not show statistically significant effects of overnight cooling, both strata exhibited positive associations between cooling and sleep efficiency. This pattern suggests that cooling may improve sleep quality, even if the effect is not strong enough to reach significance thresholds in this sample.
+
+## Sleep Fragmentation
+
+### Wake Time Minutes
+
+Wake Time reflects the total number of minutes a participant was awake during their primary nighttime sleep period. It serves as a measure of sleep fragmentation, with higher values indicating more disrupted or restless sleep.
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+## Temp vs TST top plot ----
+model_temp <- lm(Wake.Time..mins. ~ avg_min_temp + age_at_start + bmi + ses, 
+                 data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(coef(summary_temp)["avg_min_temp", "Estimate"], 2)
+p_value_temp <- signif(coef(summary_temp)["avg_min_temp", "Pr(>|t|)"], 2)
+r_squared_temp <- round(summary_temp$r.squared, 2)
+n_temp <- nrow(combined_min_median_cutoff)
+
+
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Wake.Time..mins.)) +
+  geom_point(alpha = 0.5, size = 2, color = "black") +
+  geom_smooth(method = "lm", color = "black", se = TRUE, fill = "grey", alpha = 0.2) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Effect of Minimum Temperature",
+    x = "Minimum Temperature (°C)",
+    y = "Wake Time (mins)"
+  ) +
+  annotate("text",
+           x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.2,
+           y = max(combined_min_median_cutoff$Wake.Time..mins., na.rm = TRUE) - 30,
+           label = paste("Slope =", slope_temp,
+                         "\nP =", p_value_temp,
+                         "\nR² =", r_squared_temp,
+                         "\nN =", n_temp),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.46)
+  )
+
+
+
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$delta_c, na.rm = TRUE)
+ylim_shared <- range(combined_min_median_cutoff$Wake.Time..mins., na.rm = TRUE) 
+
+# Model for Below Median
+model_below <- lm(Wake.Time..mins. ~ delta_c + age_at_start + bmi + ses, data = low_min_temp_median_cutoff)
+summary_below <- summary(model_below)
+
+slope_below <- round(coef(summary_below)["delta_c", "Estimate"], 2)
+p_value_below <- signif(coef(summary_below)["delta_c", "Pr(>|t|)"], 2)
+r_squared_below <- round(summary_below$r.squared, 2)
+n_below <- nrow(low_min_temp_median_cutoff)
+
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = Wake.Time..mins.)) +
+  geom_point(alpha = 0.65, color = "#1f77b4") +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", color = "#1f77b4", alpha = 0.3) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Below Median Min Temp",
+    x = "Centered Delta (Δ)",
+    y = "Wake Time (mins)"
+  ) + coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(low_min_temp_median_cutoff$delta_c, na.rm = TRUE) + 0.1,
+           y = max(low_min_temp_median_cutoff$Wake.Time..mins., na.rm = TRUE) - 10,
+           label = paste("Slope =", slope_below,
+                         "\nP =", p_value_below,
+                         "\nR² =", r_squared_below,
+                         "\nN =", n_below),
+           hjust = 0, vjust = 0.25, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+
+# Model for Above Median
+model_above <- lm(Wake.Time..mins. ~ delta_c + age_at_start + bmi + ses, data = high_min_temp_median_cutoff)
+summary_above <- summary(model_above)
+
+slope_above <- round(coef(summary_above)["delta_c", "Estimate"], 2)
+p_value_above <- signif(coef(summary_above)["delta_c", "Pr(>|t|)"], 2)
+r_squared_above <- round(summary_above$r.squared, 2)
+n_above <- nrow(high_min_temp_median_cutoff)
+
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = Wake.Time..mins.)) +
+  geom_point(alpha = 0.65, color = "#ff7f0e") +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", color = "#ff7f0e", alpha = 0.3) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Above Median Min Temp",
+    x = "Centered Delta (Δ)",
+    y = "Wake Time (mins)"
+  ) + coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(high_min_temp_median_cutoff$delta_c, na.rm = TRUE) - 1,
+           y = max(high_min_temp_median_cutoff$Wake.Time..mins., na.rm = TRUE) - 10,
+           label = paste("Slope =", slope_above,
+                         "\nP =", p_value_above,
+                         "\nR² =", r_squared_above,
+                         "\nN =", n_above),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+
+
+
+## patchwork arrange plots 
+
+# Bottom row: patchwork of your two delta plots
+bottom_combined <- (plot_below + plot_above) +
+  plot_layout(ncol = 2) +
+  plot_annotation(
+    title = "Effect of Cooling (Delta) on Sleep Percent by Min Temp Group",
+    theme = theme(
+      plot.title = element_text(size = 16, face = "bold", hjust = 0.5)
+    )
+  )
+
+# Combine top and bottom
+final_plot <- plot_temp / bottom_combined +
+  plot_annotation(
+  title = "Minutes Awake During Sleep Period and Temperature",
+  caption = "Lower plots shows effect of nighttime cooling (delta) stratified by minimum temperature group.",
+  theme = theme(
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+    plot.caption = element_text(size = 12, hjust = 0.5, margin = margin(t = 10))
+  )
+)
+
+final_plot
+```
+
+**Key Results:**
+
+-   Without accounting for overnight cooling, minimum nighttime temperature is not significantly associated with wake time (slope = 2.32, p = 0.466).
+
+-   Among participants with below-median nighttime temperatures, each °C increase in cooling is associated with 9.8 fewer minutes awake during the night (p = 0.029).
+
+-   Among participants with above-median nighttime temperatures, delta has no significant association with wake time (slope = −6.73, p = 0.523), though the direction of the effect remains consistent.
+
+**Interpretation:**
+
+While minimum nighttime temperature alone does not appear to impact wake time, stratified models reveal a more nuanced pattern. For individuals experiencing cooler nights, greater overnight cooling is significantly associated with reduced nighttime wakefulness, suggesting that temperature variability may support more consolidated sleep. For those in the hotter temperature group, the relationship is in the same direction but not statistically significant. These results suggest that cooling may help reduce sleep fragmentation.
+
+## Summary
+
+Across all three outcomes—total sleep time, sleep efficiency, and wake time—our findings suggest that nighttime heat negatively affects sleep, and that cooler overnight conditions (relative to peak daytime temperature) may help mitigate these effects. While some relationships did not reach statistical significance, the direction and magnitude of effects consistently point to overnight cooling as a potential protective factor. These results highlight the importance of addressing nighttime heat exposure as a pathway to improving sleep health in warm climates.
+
+
+# Appendix: Other Results
+
+### Sleep Ratio 
+
+I am still unsure what this is referring to — I cannot figure out how to calculate it using other measurements, and am not sure if it is a standalone sleep variable that was recorded with the actigraphy technology.  
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+## Temp vs TST top plot ----
+model_temp <- lm(Sleep.Ratio ~ avg_min_temp + age_at_start + bmi + ses, 
+                 data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(coef(summary_temp)["avg_min_temp", "Estimate"], 2)
+p_value_temp <- signif(coef(summary_temp)["avg_min_temp", "Pr(>|t|)"], 2)
+r_squared_temp <- round(summary_temp$r.squared, 2)
+n_temp <- nrow(combined_min_median_cutoff)
+
+
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Sleep.Ratio)) +
+  geom_point(alpha = 0.5, size = 2, color = "black") +
+  geom_smooth(method = "lm", color = "black", se = TRUE, fill = "grey", alpha = 0.2) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Effect of Minimum Temperature",
+    x = "Minimum Temperature (°C)",
+    y = "Sleep Ratio"
+  ) +
+  annotate("text",
+           x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.2,
+           y = max(combined_min_median_cutoff$Sleep.Ratio, na.rm = TRUE) - 10,
+           label = paste("Slope =", slope_temp,
+                         "\nP =", p_value_temp,
+                         "\nR² =", r_squared_temp,
+                         "\nN =", n_temp),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.46)
+  )
+
+
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$delta_c, na.rm = TRUE)
+ylim_shared <- range(combined_min_median_cutoff$Sleep.Ratio, na.rm = TRUE) 
+
+# Model for Below Median
+model_below <- lm(Sleep.Ratio ~ delta_c + age_at_start + bmi + ses, data = low_min_temp_median_cutoff)
+summary_below <- summary(model_below)
+
+slope_below <- round(coef(summary_below)["delta_c", "Estimate"], 2)
+p_value_below <- signif(coef(summary_below)["delta_c", "Pr(>|t|)"], 2)
+r_squared_below <- round(summary_below$r.squared, 2)
+n_below <- nrow(low_min_temp_median_cutoff)
+
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = Sleep.Ratio)) +
+  geom_point(alpha = 0.65, color = "#1f77b4") +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", color = "#1f77b4", alpha = 0.3) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Below Median Min Temp",
+    x = "Centered Delta (Δ)",
+    y = "Sleep Ratio"
+  ) + coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(low_min_temp_median_cutoff$delta_c, na.rm = TRUE) + 0.1,
+           y = max(low_min_temp_median_cutoff$Sleep.Ratio, na.rm = TRUE) - 0,
+           label = paste("Slope =", slope_below,
+                         "\nP =", p_value_below,
+                         "\nR² =", r_squared_below,
+                         "\nN =", n_below),
+           hjust = 0, vjust = 0.25, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+
+# Model for Above Median
+model_above <- lm(Sleep.Ratio ~ delta_c + age_at_start + bmi + ses, data = high_min_temp_median_cutoff)
+summary_above <- summary(model_above)
+
+slope_above <- round(coef(summary_above)["delta_c", "Estimate"], 2)
+p_value_above <- signif(coef(summary_above)["delta_c", "Pr(>|t|)"], 2)
+r_squared_above <- round(summary_above$r.squared, 2)
+n_above <- nrow(high_min_temp_median_cutoff)
+
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = Sleep.Ratio)) +
+  geom_point(alpha = 0.65, color = "#ff7f0e") +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", color = "#ff7f0e", alpha = 0.3) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Above Median Min Temp",
+    x = "Centered Delta (Δ)",
+    y = "Sleep Ratio"
+  ) + coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(high_min_temp_median_cutoff$delta_c, na.rm = TRUE) - 1,
+           y = max(high_min_temp_median_cutoff$Sleep.Ratio, na.rm = TRUE) - 10,
+           label = paste("Slope =", slope_above,
+                         "\nP =", p_value_above,
+                         "\nR² =", r_squared_above,
+                         "\nN =", n_above),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+
+## patchwork arrange plots 
+
+# Bottom row: patchwork of your two delta plots
+bottom_combined <- (plot_below + plot_above) +
+  plot_layout(ncol = 2) +
+  plot_annotation(
+    title = "Effect of Cooling (Delta) on Sleep Ratio by Min Temp Group",
+    theme = theme(
+      plot.title = element_text(size = 16, face = "bold", hjust = 0.5)
+    )
+  )
+
+# Combine top and bottom
+final_plot <- plot_temp / bottom_combined +
+  plot_annotation(
+  title = "Sleep Ratio and Temperature",
+  caption = "Lower plots shows effect of nighttime cooling (delta) stratified by minimum temperature group.",
+  theme = theme(
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+    plot.caption = element_text(size = 12, hjust = 0.5, margin = margin(t = 10))
+  )
+)
+
+final_plot
+```
+
+### Number of Awakenings
+
+Number of times a participant awoke during their night of sleep.
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+## Temp vs TST top plot ----
+model_temp <- lm(Number.of.Awakenings ~ avg_min_temp + age_at_start + bmi + ses, 
+                 data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(coef(summary_temp)["avg_min_temp", "Estimate"], 2)
+p_value_temp <- signif(coef(summary_temp)["avg_min_temp", "Pr(>|t|)"], 2)
+r_squared_temp <- round(summary_temp$r.squared, 2)
+n_temp <- nrow(combined_min_median_cutoff)
+
+
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Number.of.Awakenings)) +
+  geom_point(alpha = 0.5, size = 2, color = "black") +
+  geom_smooth(method = "lm", color = "black", se = TRUE, fill = "grey", alpha = 0.2) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Effect of Minimum Temperature",
+    x = "Minimum Temperature (°C)",
+    y = "Number of Awakenings"
+  ) +
+  annotate("text",
+           x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.2,
+           y = max(combined_min_median_cutoff$Number.of.Awakenings, na.rm = TRUE) - 10,
+           label = paste("Slope =", slope_temp,
+                         "\nP =", p_value_temp,
+                         "\nR² =", r_squared_temp,
+                         "\nN =", n_temp),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.46)
+  )
+
+
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$delta_c, na.rm = TRUE)
+ylim_shared <- range(combined_min_median_cutoff$Number.of.Awakenings, na.rm = TRUE) 
+
+# Model for Below Median
+model_below <- lm(Number.of.Awakenings ~ delta_c + age_at_start + bmi + ses, data = low_min_temp_median_cutoff)
+summary_below <- summary(model_below)
+
+slope_below <- round(coef(summary_below)["delta_c", "Estimate"], 2)
+p_value_below <- signif(coef(summary_below)["delta_c", "Pr(>|t|)"], 2)
+r_squared_below <- round(summary_below$r.squared, 2)
+n_below <- nrow(low_min_temp_median_cutoff)
+
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = Number.of.Awakenings)) +
+  geom_point(alpha = 0.65, color = "#1f77b4") +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", color = "#1f77b4", alpha = 0.3) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Below Median Min Temp",
+    x = "Centered Delta (Δ)",
+    y = "Number of Awakenings"
+  ) + coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(low_min_temp_median_cutoff$delta_c, na.rm = TRUE) + 0.1,
+           y = max(low_min_temp_median_cutoff$Number.of.Awakenings, na.rm = TRUE) - 15,
+           label = paste("Slope =", slope_below,
+                         "\nP =", p_value_below,
+                         "\nR² =", r_squared_below,
+                         "\nN =", n_below),
+           hjust = 0, vjust = 0.25, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+
+# Model for Above Median
+model_above <- lm(Number.of.Awakenings ~ delta_c + age_at_start + bmi + ses, data = high_min_temp_median_cutoff)
+summary_above <- summary(model_above)
+
+slope_above <- round(coef(summary_above)["delta_c", "Estimate"], 2)
+p_value_above <- signif(coef(summary_above)["delta_c", "Pr(>|t|)"], 2)
+r_squared_above <- round(summary_above$r.squared, 2)
+n_above <- nrow(high_min_temp_median_cutoff)
+
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = Number.of.Awakenings)) +
+  geom_point(alpha = 0.65, color = "#ff7f0e") +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", color = "#ff7f0e", alpha = 0.3) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Above Median Min Temp",
+    x = "Centered Delta (Δ)",
+    y = "Number of Awakenings"
+  ) + coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(high_min_temp_median_cutoff$delta_c, na.rm = TRUE) - 1,
+           y = max(high_min_temp_median_cutoff$Number.of.Awakenings, na.rm = TRUE) - 10,
+           label = paste("Slope =", slope_above,
+                         "\nP =", p_value_above,
+                         "\nR² =", r_squared_above,
+                         "\nN =", n_above),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+
+## patchwork arrange plots 
+
+# Bottom row: patchwork of your two delta plots
+bottom_combined <- (plot_below + plot_above) +
+  plot_layout(ncol = 2) +
+  plot_annotation(
+    title = "Effect of Cooling (Delta) on Number of Awakenings by Min Temp Group",
+    theme = theme(
+      plot.title = element_text(size = 16, face = "bold", hjust = 0.5)
+    )
+  )
+
+# Combine top and bottom
+final_plot <- plot_temp / bottom_combined +
+  plot_annotation(
+  title = "Number of Awakenings and Temperature",
+  caption = "Lower plots shows effect of nighttime cooling (delta) stratified by minimum temperature group.",
+  theme = theme(
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+    plot.caption = element_text(size = 12, hjust = 0.5, margin = margin(t = 10))
+  )
+)
+
+final_plot
+```
+
+
+### Mean Awakening Mins
+
+Average length of time participant was awake during an awakening.
+
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+## Temp vs TST top plot ----
+model_temp <- lm(Mean.Awakening..mins. ~ avg_min_temp + age_at_start + bmi + ses, 
+                 data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(coef(summary_temp)["avg_min_temp", "Estimate"], 2)
+p_value_temp <- signif(coef(summary_temp)["avg_min_temp", "Pr(>|t|)"], 2)
+r_squared_temp <- round(summary_temp$r.squared, 2)
+n_temp <- nrow(combined_min_median_cutoff)
+
+
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Mean.Awakening..mins.)) +
+  geom_point(alpha = 0.5, size = 2, color = "black") +
+  geom_smooth(method = "lm", color = "black", se = TRUE, fill = "grey", alpha = 0.2) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Effect of Minimum Temperature",
+    x = "Minimum Temperature (°C)",
+    y = "Mean Awakening Mins"
+  ) +
+  annotate("text",
+           x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.2,
+           y = max(combined_min_median_cutoff$Mean.Awakening..mins., na.rm = TRUE) - 0,
+           label = paste("Slope =", slope_temp,
+                         "\nP =", p_value_temp,
+                         "\nR² =", r_squared_temp,
+                         "\nN =", n_temp),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.46)
+  )
+
+
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$delta_c, na.rm = TRUE)
+ylim_shared <- range(combined_min_median_cutoff$Mean.Awakening..mins., na.rm = TRUE) 
+
+# Model for Below Median
+model_below <- lm(Mean.Awakening..mins. ~ delta_c + age_at_start + bmi + ses, data = low_min_temp_median_cutoff)
+summary_below <- summary(model_below)
+
+slope_below <- round(coef(summary_below)["delta_c", "Estimate"], 2)
+p_value_below <- signif(coef(summary_below)["delta_c", "Pr(>|t|)"], 2)
+r_squared_below <- round(summary_below$r.squared, 2)
+n_below <- nrow(low_min_temp_median_cutoff)
+
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = Mean.Awakening..mins.)) +
+  geom_point(alpha = 0.65, color = "#1f77b4") +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", color = "#1f77b4", alpha = 0.3) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Below Median Min Temp",
+    x = "Centered Delta (Δ)",
+    y = "Mean Awakening Mins"
+  ) + coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(low_min_temp_median_cutoff$delta_c, na.rm = TRUE) + 0.1,
+           y = max(low_min_temp_median_cutoff$Mean.Awakening..mins., na.rm = TRUE) - 5,
+           label = paste("Slope =", slope_below,
+                         "\nP =", p_value_below,
+                         "\nR² =", r_squared_below,
+                         "\nN =", n_below),
+           hjust = 0, vjust = 0.25, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+
+# Model for Above Median
+model_above <- lm(Mean.Awakening..mins. ~ delta_c + age_at_start + bmi + ses, data = high_min_temp_median_cutoff)
+summary_above <- summary(model_above)
+
+slope_above <- round(coef(summary_above)["delta_c", "Estimate"], 2)
+p_value_above <- signif(coef(summary_above)["delta_c", "Pr(>|t|)"], 2)
+r_squared_above <- round(summary_above$r.squared, 2)
+n_above <- nrow(high_min_temp_median_cutoff)
+
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = Mean.Awakening..mins.)) +
+  geom_point(alpha = 0.65, color = "#ff7f0e") +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", color = "#ff7f0e", alpha = 0.3) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Above Median Min Temp",
+    x = "Centered Delta (Δ)",
+    y = "Mean Awakening Mins"
+  ) + coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(high_min_temp_median_cutoff$delta_c, na.rm = TRUE) - 1,
+           y = max(high_min_temp_median_cutoff$Mean.Awakening..mins., na.rm = TRUE) - 0,
+           label = paste("Slope =", slope_above,
+                         "\nP =", p_value_above,
+                         "\nR² =", r_squared_above,
+                         "\nN =", n_above),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+
+## patchwork arrange plots 
+
+# Bottom row: patchwork of your two delta plots
+bottom_combined <- (plot_below + plot_above) +
+  plot_layout(ncol = 2) +
+  plot_annotation(
+    title = "Effect of Cooling (Delta) on Mean Awakenings Minutes by Min Temp Group",
+    theme = theme(
+      plot.title = element_text(size = 16, face = "bold", hjust = 0.5)
+    )
+  )
+
+# Combine top and bottom
+final_plot <- plot_temp / bottom_combined +
+  plot_annotation(
+  title = "Mean Awakening Minutes and Temperature",
+  caption = "Lower plots shows effect of nighttime cooling (delta) stratified by minimum temperature group.",
+  theme = theme(
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+    plot.caption = element_text(size = 12, hjust = 0.5, margin = margin(t = 10))
+  )
+)
+
+final_plot
+```
+
+
+### Sleep Onset Latency
+
+Time it takes to fall asleep, from the moment a participant turns off the lights or goes to bed, until they enter any stage of sleep
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+## Temp vs TST top plot ----
+model_temp <- lm(sqrt(Sleep.Onset.Latency..mins.) ~ avg_min_temp + age_at_start + bmi + ses, 
+                 data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(coef(summary_temp)["avg_min_temp", "Estimate"], 2)
+p_value_temp <- signif(coef(summary_temp)["avg_min_temp", "Pr(>|t|)"], 2)
+r_squared_temp <- round(summary_temp$r.squared, 2)
+n_temp <- nrow(combined_min_median_cutoff)
+
+
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = sqrt(Sleep.Onset.Latency..mins.))) +
+  geom_point(alpha = 0.5, size = 2, color = "black") +
+  geom_smooth(method = "lm", color = "black", se = TRUE, fill = "grey", alpha = 0.2) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Effect of Minimum Temperature",
+    x = "Minimum Temperature (°C)",
+    y = "SQRT Sleep Onset Latency (mins)"
+  ) +
+  annotate("text",
+           x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.2,
+           y = max(sqrt(combined_min_median_cutoff$Sleep.Onset.Latency..mins.), na.rm = TRUE) - 0,
+           label = paste("Slope =", slope_temp,
+                         "\nP =", p_value_temp,
+                         "\nR² =", r_squared_temp,
+                         "\nN =", n_temp),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.46)
+  )
+
+
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$delta_c, na.rm = TRUE)
+ylim_shared <- range(sqrt(combined_min_median_cutoff$Sleep.Onset.Latency..mins.), na.rm = TRUE)
+
+# Model for Below Median
+model_below <- lm(sqrt(Sleep.Onset.Latency..mins.) ~ delta_c + age_at_start + bmi + ses, data = low_min_temp_median_cutoff)
+summary_below <- summary(model_below)
+
+slope_below <- round(coef(summary_below)["delta_c", "Estimate"], 2)
+p_value_below <- signif(coef(summary_below)["delta_c", "Pr(>|t|)"], 2)
+r_squared_below <- round(summary_below$r.squared, 2)
+n_below <- nrow(low_min_temp_median_cutoff)
+
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = sqrt(Sleep.Onset.Latency..mins.))) +
+  geom_point(alpha = 0.65, color = "#1f77b4") +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", color = "#1f77b4", alpha = 0.3) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Below Median Min Temp",
+    x = "Centered Delta (Δ)",
+    y = "SQRT Sleep Onset Latency (mins)"
+  ) + coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(low_min_temp_median_cutoff$delta_c, na.rm = TRUE) + 0.1,
+           y = max(sqrt(low_min_temp_median_cutoff$Sleep.Onset.Latency..mins.), na.rm = TRUE) - 5,
+           label = paste("Slope =", slope_below,
+                         "\nP =", p_value_below,
+                         "\nR² =", r_squared_below,
+                         "\nN =", n_below),
+           hjust = 0, vjust = 0.25, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+
+# Model for Above Median
+model_above <- lm(sqrt(Sleep.Onset.Latency..mins.) ~ delta_c + age_at_start + bmi + ses, data = high_min_temp_median_cutoff)
+summary_above <- summary(model_above)
+
+slope_above <- round(coef(summary_above)["delta_c", "Estimate"], 2)
+p_value_above <- signif(coef(summary_above)["delta_c", "Pr(>|t|)"], 2)
+r_squared_above <- round(summary_above$r.squared, 2)
+n_above <- nrow(high_min_temp_median_cutoff)
+
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = sqrt(Sleep.Onset.Latency..mins.))) +
+  geom_point(alpha = 0.65, color = "#ff7f0e") +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", color = "#ff7f0e", alpha = 0.3) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Above Median Min Temp",
+    x = "Centered Delta (Δ)",
+    y = "SQRT Sleep Onset Latency (mins)"
+  ) + coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(high_min_temp_median_cutoff$delta_c, na.rm = TRUE) - 1,
+           y = max(sqrt(high_min_temp_median_cutoff$Sleep.Onset.Latency..mins.), na.rm = TRUE) - 0,
+           label = paste("Slope =", slope_above,
+                         "\nP =", p_value_above,
+                         "\nR² =", r_squared_above,
+                         "\nN =", n_above),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+
+## patchwork arrange plots 
+
+# Bottom row: patchwork of your two delta plots
+bottom_combined <- (plot_below + plot_above) +
+  plot_layout(ncol = 2) +
+  plot_annotation(
+    title = "Effect of Cooling (Delta) on SQRT Sleep Onset Latency by Min Temp Group",
+    theme = theme(
+      plot.title = element_text(size = 16, face = "bold", hjust = 0.5)
+    )
+  )
+
+# Combine top and bottom
+final_plot <- plot_temp / bottom_combined +
+  plot_annotation(
+  title = "Sleep Onset Latency and Temperature",
+  caption = "Lower plots shows effect of nighttime cooling (delta) stratified by minimum temperature group.",
+  theme = theme(
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+    plot.caption = element_text(size = 12, hjust = 0.5, margin = margin(t = 10))
+  )
+)
+
+final_plot
+```
+
+### Wake Onset to Offset
+
+Time spent awake after sleep onset. So time spent awake during the night until final awakening.
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=12, fig.width=10}
+
+## Temp vs TST top plot ----
+model_temp <- lm(Wake.Onset.to.Offset..mins. ~ avg_min_temp + age_at_start + bmi + ses, 
+                 data = combined_min_median_cutoff)
+
+summary_temp <- summary(model_temp)
+
+slope_temp <- round(coef(summary_temp)["avg_min_temp", "Estimate"], 2)
+p_value_temp <- signif(coef(summary_temp)["avg_min_temp", "Pr(>|t|)"], 2)
+r_squared_temp <- round(summary_temp$r.squared, 2)
+n_temp <- nrow(combined_min_median_cutoff)
+
+
+plot_temp <- combined_min_median_cutoff %>%
+  ggplot(aes(x = avg_min_temp, y = Wake.Onset.to.Offset..mins.)) +
+  geom_point(alpha = 0.5, size = 2, color = "black") +
+  geom_smooth(method = "lm", color = "black", se = TRUE, fill = "grey", alpha = 0.2) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Effect of Minimum Temperature",
+    x = "Minimum Temperature (°C)",
+    y = "Wake Onset to Offset"
+  ) +
+  annotate("text",
+           x = min(combined_min_median_cutoff$avg_min_temp, na.rm = TRUE) + 0.2,
+           y = max(combined_min_median_cutoff$Wake.Onset.to.Offset..mins., na.rm = TRUE) - 30,
+           label = paste("Slope =", slope_temp,
+                         "\nP =", p_value_temp,
+                         "\nR² =", r_squared_temp,
+                         "\nN =", n_temp),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.46)
+  )
+
+
+
+# Get min/max values across both groups
+xlim_shared <- range(combined_min_median_cutoff$delta_c, na.rm = TRUE)
+ylim_shared <- range(combined_min_median_cutoff$Wake.Onset.to.Offset..mins., na.rm = TRUE) 
+
+# Model for Below Median
+model_below <- lm(Wake.Onset.to.Offset..mins. ~ delta_c + age_at_start + bmi + ses, data = low_min_temp_median_cutoff)
+summary_below <- summary(model_below)
+
+slope_below <- round(coef(summary_below)["delta_c", "Estimate"], 2)
+p_value_below <- signif(coef(summary_below)["delta_c", "Pr(>|t|)"], 2)
+r_squared_below <- round(summary_below$r.squared, 2)
+n_below <- nrow(low_min_temp_median_cutoff)
+
+plot_below <- low_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = Wake.Onset.to.Offset..mins.)) +
+  geom_point(alpha = 0.65, color = "#1f77b4") +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", color = "#1f77b4", alpha = 0.3) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Below Median Min Temp",
+    x = "Centered Delta (Δ)",
+    y = "Wake Onset to Offset (mins)"
+  ) + coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(low_min_temp_median_cutoff$delta_c, na.rm = TRUE) + 0.1,
+           y = max(low_min_temp_median_cutoff$Wake.Onset.to.Offset..mins., na.rm = TRUE) - 50,
+           label = paste("Slope =", slope_below,
+                         "\nP =", p_value_below,
+                         "\nR² =", r_squared_below,
+                         "\nN =", n_below),
+           hjust = 0, vjust = 0.25, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+
+# Model for Above Median
+model_above <- lm(Wake.Onset.to.Offset..mins. ~ delta_c + age_at_start + bmi + ses, data = high_min_temp_median_cutoff)
+summary_above <- summary(model_above)
+
+slope_above <- round(coef(summary_above)["delta_c", "Estimate"], 2)
+p_value_above <- signif(coef(summary_above)["delta_c", "Pr(>|t|)"], 2)
+r_squared_above <- round(summary_above$r.squared, 2)
+n_above <- nrow(high_min_temp_median_cutoff)
+
+plot_above <- high_min_temp_median_cutoff %>%
+  ggplot(aes(x = delta_c, y = Wake.Onset.to.Offset..mins.)) +
+  geom_point(alpha = 0.65, color = "#ff7f0e") +
+  geom_smooth(method = "lm", se = TRUE, fill = "gray80", color = "#ff7f0e", alpha = 0.3) +
+  theme_classic(base_size = 14) +
+  labs(
+    title = "Above Median Min Temp",
+    x = "Centered Delta (Δ)",
+    y = "Wake Onset to Offset (mins)"
+  ) + coord_cartesian(xlim = xlim_shared, ylim = ylim_shared) +
+  annotate("text",
+           x = min(high_min_temp_median_cutoff$delta_c, na.rm = TRUE) - 1,
+           y = max(high_min_temp_median_cutoff$Wake.Onset.to.Offset..mins., na.rm = TRUE) - 10,
+           label = paste("Slope =", slope_above,
+                         "\nP =", p_value_above,
+                         "\nR² =", r_squared_above,
+                         "\nN =", n_above),
+           hjust = 0, vjust = 1, size = 4) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+
+## patchwork arrange plots 
+
+# Bottom row: patchwork of your two delta plots
+bottom_combined <- (plot_below + plot_above) +
+  plot_layout(ncol = 2) +
+  plot_annotation(
+    title = "Effect of Cooling (Delta) on Wake Onset to Offset by Min Temp Group",
+    theme = theme(
+      plot.title = element_text(size = 16, face = "bold", hjust = 0.5)
+    )
+  )
+
+# Combine top and bottom
+final_plot <- plot_temp / bottom_combined +
+  plot_annotation(
+  title = "Wake Onset to Offset and Temperature",
+  caption = "Lower plots shows effect of nighttime cooling (delta) stratified by minimum temperature group.",
+  theme = theme(
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+    plot.caption = element_text(size = 12, hjust = 0.5, margin = margin(t = 10))
+  )
+)
+
+final_plot
+```
+

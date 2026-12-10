@@ -1,0 +1,1397 @@
+---
+title: "Crysis Short vs Long Form Comp"
+output: 
+  html_document:
+    toc: true
+    toc_depth: 6
+    toc_float: true
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+# The rendering environment's default locale is "C" (ASCII-only), which breaks
+# rendering of non-ASCII characters (e.g. the ° symbol) in both base R and
+# ggplot2 graphics -- it shows up as "27.4..C" instead of "27.4°C". Setting a
+# UTF-8 locale here fixes this for every figure in the document.
+try(Sys.setlocale("LC_CTYPE", "en_US.UTF-8"), silent = TRUE)
+```
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+## Load in the packages 
+library(here)
+library(tidyverse)
+library(ggridges)
+library(stargazer)
+library(forcats) # For reordering factor levels
+library(patchwork)
+
+library(readxl)     # reading Excel files
+library(labelled)   # labeling columns 
+library(haven)
+library(stargazer)
+library(dlnm)
+library(data.table)
+library(forcats) # For reordering factor levels
+library(broom)
+library(MASS)
+library(psych) # weighted kappa (cohen.kappa)
+library(scales) # percent_format()
+library(gtsummary) # participant characteristics table
+library(gt)
+
+# source in code that cleans data
+source(here("data_cleaning", "clean_stress_data.R")) # crisis_recode is the dataset of interest
+
+source(here("data_cleaning", "clean_crysis_short_form.R")) # and crisis_recode_short_form is dataset of interest
+```
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+# Every plot below is displayed inline in the HTML as usual, and also saved as a
+# high-res PDF to this folder for use in the tables/figures manuscript doc.
+fig_dir <- here("4_short_form_paper", "tables_figures")
+
+save_pdf <- function(plot, filename, width = 7, height = 5) {
+  # cairo_pdf requires XQuartz, which isn't installed on this machine, so we
+  # use macOS's native quartz() PDF device instead -- it embeds fonts
+  # (required for journal submission) and handles Unicode natively, so
+  # special characters like "°" and "–" render correctly without needing the
+  # WinAnsi encoding workaround the base pdf() device required.
+  path <- file.path(fig_dir, paste0(filename, ".pdf"))
+  grDevices::quartz(type = "pdf", file = path, width = width, height = height)
+  print(plot)
+  grDevices::dev.off()
+}
+```
+
+This document compares Sum NDS scores from the long and short CRYSIS-R forms, examines sources of underestimation, and compares heat-stress DLNM results with the long form. 
+
+# Sum NDS score comparison
+
+```{r, echo=FALSE, warning=FALSE,message=FALSE}
+long_sum <- crisis_recode %>%
+  mutate(
+    survey_date = ymd(quessetd),
+    instance_id = paste(mstudyid, survey_date, sep = "__"),
+    sum_nds_long12 = sum_nds
+  ) %>%
+  transmute(mstudyid, survey_date, instance_id, sum_nds_long12,
+            sum_nds_category_long = sum_nds_category) %>%
+  filter(!is.na(survey_date))
+
+short_sum <- crisis_recode_short_form %>%
+  mutate(
+    survey_date = ymd(quessetd),
+    instance_id = paste(mstudyid, survey_date, sep = "__"),
+    sum_nds_short = sum_nds
+  ) %>%
+  transmute(mstudyid, survey_date, instance_id, sum_nds_short,
+            sum_nds_category_short = sum_nds_category) %>%
+  filter(!is.na(survey_date))
+
+paired_sum <- long_sum %>%
+  inner_join(short_sum, by = c("instance_id", "mstudyid", "survey_date"))
+```
+
+# Participant characteristics
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+# Demographics for the paired long/short comparison sample (dropping the
+# WBGT exposure rows used in the original DLNM paper's Table 1, since
+# heat exposure isn't a focus of this short- vs long-form comparison --
+# it's only used later for the applied DLNM validity check).
+demo_vars <- crisis_recode %>%
+  mutate(
+    survey_date = ymd(quessetd),
+    instance_id = paste(mstudyid, survey_date, sep = "__"),
+    month_delivery = lubridate::month(datdeliv),
+    season_delivery = case_when(
+      month_delivery %in% c(4,5,6,7,8,9,10) ~ "wet",
+      month_delivery %in% c(1,2,3,11,12) ~ "dry",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  transmute(
+    instance_id,
+    age, bmi, pregchn,
+    ses_num = as.numeric(wealthindex),
+    married_f = labelled::to_factor(married) %>% forcats::fct_drop(),
+    medlev_f  = labelled::to_factor(medlev)  %>% forcats::fct_drop(),
+    season_delivery = factor(season_delivery,
+                              levels = c("dry", "wet"),
+                              labels = c("Dry (Nov–Mar)", "Wet (Apr–Oct)"))
+  )
+
+table1_data <- paired_sum %>%
+  left_join(demo_vars, by = "instance_id") %>%
+  mutate(
+    sum_nds_category_long  = factor(sum_nds_category_long,  levels = c("low","moderate","high"), labels = c("Low","Moderate","High")),
+    sum_nds_category_short = factor(sum_nds_category_short, levels = c("low","moderate","high"), labels = c("Low","Moderate","High"))
+  )
+
+cat("N =", nrow(table1_data))
+
+tbl1 <- table1_data %>%
+  dplyr::select(
+    age, bmi, pregchn, season_delivery, ses_num, married_f, medlev_f,
+    sum_nds_long12, sum_nds_category_long,
+    sum_nds_short, sum_nds_category_short
+  ) %>%
+  tbl_summary(
+    type = list(all_continuous() ~ "continuous", all_categorical() ~ "categorical",
+                sum_nds_long12 ~ "continuous", sum_nds_short ~ "continuous"),
+    statistic = list(all_continuous() ~ "{median} ({p25}, {p75})",
+                     all_categorical() ~ "{n} ({p}%)"),
+    digits = list(all_continuous() ~ 1, all_categorical() ~ 0),
+    label = list(
+      age ~ "Age (years)",
+      bmi ~ "BMI (kg/m²)",
+      pregchn ~ "Number of previous pregnancies",
+      season_delivery ~ "Season of delivery",
+      ses_num ~ "SES (1–5, 1 = least poor and 5 = very poor)",
+      married_f ~ "Marital status",
+      medlev_f ~ "Education level",
+      sum_nds_long12 ~ "Sum NDS score, long form (continuous)",
+      sum_nds_category_long ~ "Sum NDS category, long form",
+      sum_nds_short ~ "Sum NDS score, short form (continuous)",
+      sum_nds_category_short ~ "Sum NDS category, short form"
+    ),
+    missing = "ifany"
+  ) %>%
+  bold_labels() %>%
+  modify_header(
+    label ~ "**Characteristic**",
+    all_stat_cols() ~ "**Median (IQR) or n (%)**"
+  )
+
+rtf_path <- file.path(fig_dir, "table1_participant_characteristics.rtf")
+gt::gtsave(gtsummary::as_gt(tbl1), filename = rtf_path)
+
+# gt's RTF writer escapes "real" unicode characters in cell text correctly
+# (e.g. degree/superscript/dash characters elsewhere in this table), but
+# writes its own internal
+# indentation character (a non-breaking space, used to indent category
+# sub-rows) as a raw, unescaped UTF-8 byte pair instead -- invalid in RTF's
+# 7-bit text stream, so Word/Pages render it as "Â " garbage. Reading as
+# latin1 maps each raw byte to one character 1:1, so a plain string
+# replacement (then writing back out byte-for-byte) cleans this up without
+# touching the correctly-escaped unicode elsewhere in the file.
+rtf_text <- readLines(rtf_path, encoding = "latin1", warn = FALSE)
+rtf_text <- gsub("Â ", " ", rtf_text, fixed = TRUE)
+writeLines(rtf_text, rtf_path, useBytes = TRUE)
+
+tbl1
+```
+
+## Histogram comparison of distrubtions
+
+```{r, echo=FALSE, warning=FALSE,message=FALSE}
+dist_df <- paired_sum %>%
+  dplyr::select(mstudyid, sum_nds_long12, sum_nds_short) %>%
+  pivot_longer(
+    cols = c(sum_nds_long12, sum_nds_short),
+    names_to = "form",
+    values_to = "sum_nds"
+  ) %>%
+  mutate(
+    form = recode(form,
+      sum_nds_long12 = "Long (12 domains)",
+      sum_nds_short  = "Short (11 domains)"
+    )
+  ) %>%
+  filter(!is.na(sum_nds))
+
+
+
+x_max <- max(dist_df$sum_nds, na.rm = TRUE)
+
+p_long <- dist_df %>%
+  filter(form == "Long (12 domains)") %>%
+  ggplot(aes(x = sum_nds)) +
+  geom_bar() +
+  scale_x_continuous(breaks = 0:x_max, limits = c(-0.5, x_max + 0.5)) +
+  labs(x = "Sum NDS", y = "Count") +
+  theme_classic()
+
+p_short <- dist_df %>%
+  filter(form == "Short (11 domains)") %>%
+  ggplot(aes(x = sum_nds)) +
+  geom_bar() +
+  scale_x_continuous(breaks = 0:x_max, limits = c(-0.5, x_max + 0.5)) +
+  labs(x = "Sum NDS", y = "Count") +
+  theme_classic()
+
+```
+
+```{r, echo=FALSE, warning=FALSE,message=FALSE}
+p_dist_combined <- p_long / p_short
+save_pdf(p_dist_combined, "histogram_distribution_long_vs_short", width = 6.69, height = 4.78)
+p_dist_combined
+```
+
+## Joint distribution comparison 
+```{r, echo=FALSE, warning=FALSE,message=FALSE}
+p_joint_dist <- ggplot(paired_sum, aes(x = sum_nds_long12, y = sum_nds_short)) +
+  geom_jitter(width = 0.15, height = 0.15, alpha = 0.3) +
+  geom_abline(slope = 1, intercept = 0) +
+  scale_x_continuous(breaks = 0:max(paired_sum$sum_nds_long12, na.rm=TRUE)) +
+  scale_y_continuous(breaks = 0:max(paired_sum$sum_nds_short, na.rm=TRUE)) +
+  labs(
+    x = "Sum NDS (Long form: 12 domains)",
+    y = "Sum NDS (Short form: 11 domains)",
+    title = "Joint distribution of Sum NDS for short and long Crysis survey"
+  ) +
+  theme_classic()
+
+save_pdf(p_joint_dist, "joint_distribution_comparison", width = 7, height = 5)
+p_joint_dist
+```
+
+## mean/median differences in Sum NDS and percent lower vs equal
+```{r, echo=FALSE, warning=FALSE,message=FALSE}
+diff_summary <- paired_sum %>%
+  mutate(diff = sum_nds_short - sum_nds_long12) %>%
+  summarise(
+    mean_diff = mean(diff, na.rm = TRUE),
+    sd_diff = sd(diff, na.rm = TRUE),
+    median_diff = median(diff, na.rm = TRUE),
+    q1_diff = quantile(diff, 0.25, na.rm = TRUE),
+    q3_diff = quantile(diff, 0.75, na.rm = TRUE),
+    iqr_diff = IQR(diff, na.rm = TRUE),
+    pct_equal = mean(diff == 0),
+    pct_lower = mean(diff < 0)
+  )
+diff_summary
+```
+
+## Histogram of score differences (short − long)
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+diff_hist_df <- paired_sum %>%
+  mutate(diff = sum_nds_short - sum_nds_long12)
+
+p_diff_hist <- ggplot(diff_hist_df, aes(x = diff)) +
+  geom_histogram(binwidth = 1, color = "white", boundary = -0.5) +
+  geom_vline(xintercept = diff_summary$mean_diff, color = "blue", linetype = "solid") +
+  geom_vline(xintercept = diff_summary$median_diff, color = "red", linetype = "dashed") +
+  scale_x_continuous(breaks = seq(min(diff_hist_df$diff), max(diff_hist_df$diff), by = 1)) +
+  labs(
+    x = "Difference in Sum NDS (short - long)",
+    y = "Count"
+  ) +
+  theme_classic()
+
+save_pdf(p_diff_hist, "histogram_score_differences", width = 6.69, height = 4.78)
+p_diff_hist
+```
+
+The distribution of Sum NDS scores from the short form is shifted toward lower values relative to the long form, indicating that fewer stress domains are typically captured. The short form produced lower scores in 60% of paired observations, with an average difference of approximately one domain (mean = `r round(diff_summary$mean_diff, 2)`, SD = `r round(diff_summary$sd_diff, 2)`; median = `r diff_summary$median_diff`, IQR = `r diff_summary$iqr_diff`). From the joint distribution plot, it appears that for the vast majority of responses, the number of domains contributing to Sum NDS is between 0-2 lower in the short form.
+
+** Note that the short version of the form combines medical self and medical other into one medical domain, so there are only 11 domains in the short form version (12 in the long).
+
+## Bland-Altman style agreement check
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+ba_df <- paired_sum %>%
+  filter(!is.na(sum_nds_long12), !is.na(sum_nds_short)) %>%
+  mutate(
+    mean_score = (sum_nds_long12 + sum_nds_short) / 2,
+    diff_score = sum_nds_short - sum_nds_long12
+  )
+
+ba_mean_diff <- mean(ba_df$diff_score)
+ba_sd_diff <- sd(ba_df$diff_score)
+ba_loa_lower <- ba_mean_diff - 1.96 * ba_sd_diff
+ba_loa_upper <- ba_mean_diff + 1.96 * ba_sd_diff
+
+p_bland_altman <- ggplot(ba_df, aes(x = mean_score, y = diff_score)) +
+  geom_jitter(width = 0.1, height = 0.1, alpha = 0.3) +
+  geom_hline(yintercept = ba_mean_diff, color = "blue", linetype = "solid") +
+  geom_hline(yintercept = ba_loa_lower, color = "red", linetype = "dashed") +
+  geom_hline(yintercept = ba_loa_upper, color = "red", linetype = "dashed") +
+  labs(
+    x = "Mean of long- and short-form Sum NDS",
+    y = "Difference (short - long)"
+  ) +
+  theme_classic()
+
+save_pdf(p_bland_altman, "bland_altman_plot", width = 6.69, height = 4.78)
+p_bland_altman
+
+# check for proportional bias: does the short-long gap widen at higher scores?
+ba_bias_model <- lm(diff_score ~ mean_score, data = ba_df)
+summary(ba_bias_model)
+```
+
+The Bland-Altman plot summarizes agreement between the two forms directly in score units rather than rank or correlation. The mean bias (`r round(ba_mean_diff, 2)`) reflects the same systematic undercount seen in the raw score comparison above, and the 95% limits of agreement (`r round(ba_loa_lower, 2)` to `r round(ba_loa_upper, 2)`) describe the range within which most individual discrepancies fall. The regression of the score difference on the score mean tests for proportional bias — i.e., whether the short form's undercount grows worse for participants with higher overall stress burden, consistent with the mechanical argument that fewer items per domain reduces detection probability disproportionately for higher-domain-count individuals.
+
+## Comparison of rank
+### lower rank = lower stress score compared to sample (e.g. rank 1 would be stress score of 0)
+
+```{r, echo=FALSE, warning=FALSE,message=FALSE}
+rank_df <- paired_sum %>%
+  filter(!is.na(sum_nds_long12), !is.na(sum_nds_short)) %>%
+  mutate(
+    rank_long  = rank(sum_nds_long12, ties.method = "average"),
+    rank_short = rank(sum_nds_short,  ties.method = "average"),
+    rank_diff  = rank_short - rank_long
+  )
+
+
+p_rank_rank <- ggplot(rank_df, aes(x = rank_long, y = rank_short)) +
+  geom_count(alpha = 0.6) +
+  geom_abline(slope = 1, intercept = 0) +
+  scale_size_area(max_size = 8, name = "Number of respondents") +
+  labs(
+    x = "Rank of Sum NDS (Long form; higher = more stress domains)",
+    y = "Rank of Sum NDS (Short form; higher = more stress domains)",
+    title = "Rank–rank agreement: short vs long form"
+  ) +
+  theme_classic()
+
+save_pdf(p_rank_rank, "rank_rank_comparison", width = 7, height = 5)
+p_rank_rank
+```
+
+The plot compares each respondent’s ordinal position under the long and short forms, with the diagonal indicating perfect agreement. Most observations cluster near the 1:1 line, and departures from the diagonal typically reflect a one-domain difference in Sum NDS, which can correspond to larger rank shifts when many respondents share the same score.
+
+```{r, echo=FALSE, warning=FALSE,message=FALSE}
+
+rank_longshort <- rank_df %>%
+  dplyr::select(instance_id, rank_long, rank_short) %>%
+  pivot_longer(cols = c(rank_long, rank_short),
+               names_to = "form", values_to = "rank") %>%
+  mutate(form = recode(form,
+                       rank_long = "Long form",
+                       rank_short = "Short form"))
+
+
+p_rank_shift_hist <- ggplot(rank_df, aes(x = rank_diff)) +
+  geom_histogram(bins = 30, color = "white") +
+  labs(
+    x = "Rank(short) - Rank(long)",
+    y = "Count"
+  ) +
+  theme_classic()
+
+save_pdf(p_rank_shift_hist, "rank_shift_histogram", width = 6.69, height = 4.78)
+p_rank_shift_hist
+```
+
+Histogram of the change in ranking for each participant. Most changes are relatively small but there are a few cases where the short form ranking is much lower than the long form ranking. 
+
+## Spearman correlation between Sum NDS for long vs short form
+
+```{r, echo=FALSE, warning=FALSE,message=FALSE}
+paired_sum %>%
+  summarise(
+    n_pairs = n(),
+    spearman = cor(sum_nds_long12, sum_nds_short, method = "spearman", use = "complete.obs")
+  ) 
+```
+
+The Spearman correlation between Sum NDS scores derived from the long and short forms was 0.89 (n = 354), indicating strong ordinal agreement. This implies that the short form captures relative differences in stress burden across participants well, even though it underestimates the total number of stress domains for some individuals.
+
+
+## Domains contributing to underestimation of Sum NDS in the short form
+
+```{r, echo=FALSE, warning=FALSE,message=FALSE}
+items_long <- list(
+  Financial = c(2,3,5,6,7,8,9,10,11,12,14),
+  Legal = c(15,16,17,18,19),
+  Career = c(27,72,73,75),
+  Relationship = c(20,21,22,24,29,30,31,32,33,34,35,36,37),
+  `Home safety` = c(39,40,41),
+  `Neighborhood safety` = c(38,42,43,44,45,46,47,48),
+  `Medical self` = c(52,54,55),
+  `Medical other` = c(53,56,57,58),
+  Home = c(59,60,61,62,63,64,13),
+  Prejudice = c(66,67,68,69,70),
+  Authority = c(74,28,65),
+  Other = c(23,25,26,50,51)
+)
+
+items_short <- list(
+  Financial = c(3,6,9,14),
+  Legal = c(17,18),
+  Career = c(72,75),
+  Relationship = c(29,31,32,36),
+  `Home safety` = c(39),
+  `Neighborhood safety` = c(43,48),
+  Medical = c(55,57),      # short combines med
+  Home = c(62,13),
+  Prejudice = c(66,68),
+  Authority = c(74),
+  Other = c(26,51)
+)
+  
+
+paired_ids <- paired_sum %>% dplyr::select(mstudyid, survey_date, instance_id)
+
+item_level <- crisis_data %>%
+  mutate(
+    survey_date = ymd(quessetd),
+    instance_id = paste(mstudyid, survey_date, sep="__")
+  ) %>%
+  semi_join(paired_ids, by = "instance_id") %>%
+  dplyr::select(instance_id, matches("^[ab]\\d+$")) %>%
+  pivot_longer(matches("^[ab]\\d+$"), names_to="var", values_to="value") %>%
+  mutate(
+    type = str_sub(var,1,1),
+    item = as.integer(str_remove(var,"^[ab]"))
+  ) %>%
+  dplyr::select(-var) %>%
+  pivot_wider(names_from=type, values_from=value) %>%
+  mutate(
+    neg_item = (a == 1 & b == 1)
+  )
+
+domain_flags_long <- purrr::imap_dfr(items_long, function(items, dom){
+  item_level %>%
+    filter(item %in% items) %>%
+    group_by(instance_id) %>%
+    summarise(domain = dom, long_pos = any(neg_item, na.rm=TRUE), .groups="drop")
+})
+
+domain_flags_short <- purrr::imap_dfr(items_short, function(items, dom){
+  item_level %>%
+    filter(item %in% items) %>%
+    group_by(instance_id) %>%
+    summarise(domain = dom, short_pos = any(neg_item, na.rm=TRUE), .groups="drop")
+})
+
+domain_flags_long2 <- domain_flags_long %>%
+  mutate(domain = ifelse(domain %in% c("Medical self","Medical other"), "Medical", domain)) %>%
+  group_by(instance_id, domain) %>%
+  summarise(long_pos = any(long_pos), .groups="drop")
+
+
+down_ids <- paired_sum %>%
+  filter(sum_nds_short < sum_nds_long12) %>%
+  dplyr::select(instance_id)
+
+miss_table_items <- domain_flags_long2 %>%
+  inner_join(domain_flags_short, by = c("instance_id","domain")) %>%
+  semi_join(down_ids, by="instance_id") %>%
+  mutate(missed = (long_pos == TRUE & short_pos == FALSE)) %>%
+  group_by(domain) %>%
+  summarise(
+    n_tot_undercount_cases = n_distinct(down_ids$instance_id),
+    n_cases_domain_missed = sum(missed, na.rm=TRUE),
+    pct_undercounts_involving_domain = round(n_cases_domain_missed / n_tot_undercount_cases * 100, 1) ,
+    .groups="drop"
+  ) %>%
+  arrange(desc(pct_undercounts_involving_domain))
+
+
+miss_table_items %>%
+  DT::datatable()
+
+```
+
+This table focuses on cases where the short form produced a lower Sum NDS score than the long form (n = 213). For each domain, it reports the percentage of these undercount cases in which the short form failed to capture at least one negative event that was captured by the long form in that domain.
+
+## Domain-level undercount bar chart (main figure)
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE, fig.height=5, fig.width=7}
+p_domain_undercount <- ggplot(miss_table_items, aes(x = reorder(domain, n_cases_domain_missed), y = n_cases_domain_missed)) +
+  geom_col(fill = "gray30") +
+  geom_text(aes(label = n_cases_domain_missed), hjust = -0.2, size = 3.5) +
+  coord_flip() +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(
+    x = NULL,
+    y = "Number of undercount cases involving this domain"
+  ) +
+  theme_classic()
+
+save_pdf(p_domain_undercount, "domain_undercount_barchart", width = 6.69, height = 4.78)
+p_domain_undercount
+```
+
+
+## Item prevalence by domain
+
+```{r, echo=FALSE, warning=FALSE,message=FALSE}
+## DATA PREP ----
+
+short_items <- c(
+  3,6,9,14,        # financial
+  17,18,           # legal
+  72,75,           # career
+  29,31,32,36,     # relationship
+  39,              # home safety
+  43,48,           # neighborhood safety
+  55,57,           # medical (combined in short)
+  62,13,           # home
+  66,68,           # prejudice
+  74,              # authority
+  26,51            # other
+)
+
+domain_map <- tibble::tribble(
+  ~item, ~domain,
+   2, "Financial",  3, "Financial",  5, "Financial",  6, "Financial",  7, "Financial",  8, "Financial",
+   9, "Financial", 10, "Financial", 11, "Financial", 12, "Financial", 14, "Financial",
+  15, "Legal", 16, "Legal", 17, "Legal", 18, "Legal", 19, "Legal",
+  27, "Career", 72, "Career", 73, "Career", 75, "Career",
+  20, "Relationship", 21, "Relationship", 22, "Relationship", 24, "Relationship",
+  29, "Relationship", 30, "Relationship", 31, "Relationship", 32, "Relationship",
+  33, "Relationship", 34, "Relationship", 35, "Relationship", 36, "Relationship", 37, "Relationship",
+  39, "Home safety", 40, "Home safety", 41, "Home safety",
+  42, "Neighborhood safety", 43, "Neighborhood safety", 44, "Neighborhood safety", 45, "Neighborhood safety",
+  46, "Neighborhood safety", 47, "Neighborhood safety", 48, "Neighborhood safety", 38, "Neighborhood safety",
+  52, "Medical self", 54, "Medical self", 55, "Medical self",
+  53, "Medical other", 56, "Medical other", 57, "Medical other", 58, "Medical other",
+  59, "Home", 60, "Home", 61, "Home", 62, "Home", 63, "Home", 64, "Home", 13, "Home",
+  66, "Prejudice", 67, "Prejudice", 68, "Prejudice", 69, "Prejudice", 70, "Prejudice",
+  74, "Authority", 28, "Authority", 65, "Authority",
+  25, "Other", 26, "Other", 50, "Other", 51, "Other", 23, "Other"
+) %>%
+  mutate(in_short = item %in% short_items)
+
+
+
+item_long <- crisis_data %>%
+  mutate(
+    survey_date = lubridate::ymd(quessetd),
+    instance_id = paste(mstudyid, survey_date, sep="__")
+  ) %>%
+  dplyr::select(mstudyid, survey_date, instance_id, matches("^[ab]\\d+$")) %>%
+  pivot_longer(
+    cols = matches("^[ab]\\d+$"),
+    names_to = "var",
+    values_to = "value"
+  ) %>%
+  mutate(
+    type = str_sub(var, 1, 1),
+    item = as.integer(str_remove(var, "^[ab]"))
+  ) %>%
+  dplyr::select(-var) %>%
+  pivot_wider(names_from = type, values_from = value) %>%
+  # now we have columns a and b, plus item
+  left_join(domain_map, by = "item") %>%
+  filter(!is.na(domain))  # keep only items that are in your domain scoring universe
+
+
+item_prev <- item_long %>%
+  mutate(neg = (a == 1 & b == 1)) %>%
+  group_by(domain, item, in_short) %>%
+  summarise(
+    n = n(),
+    sum_neg = sum(neg),
+    pct_neg = mean(neg, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r, echo=FALSE, warning=FALSE,message=FALSE, fig.height=8.6, fig.width=6.69}
+plot_df <- item_prev %>%
+  group_by(domain) %>%
+  mutate(item_label = paste0("Item ", item)) %>%
+  ungroup()
+
+# ncol = 3 (instead of facet_wrap's default near-square 4x3) gives each panel
+# more width, which fixes strip-title truncation (e.g. "Home safety",
+# "Medical other"); the resulting 4x3 grid needs more total height to avoid
+# cramping the item-heavy panels (e.g. Relationship has ~12 items), which we
+# have room for since 119mm was well under BMC's 225mm max height.
+p_item_prevalence_color <- ggplot(plot_df, aes(
+  x = pct_neg,
+  y = reorder(item_label, pct_neg),
+  fill = in_short
+)) +
+  geom_col() +
+  facet_wrap(~ domain, scales = "free_y", ncol = 3) +
+  scale_x_continuous(labels = percent_format(accuracy = 1)) +
+  labs(
+    x = "Percent mothers who experienced event with negative valence",
+    y = NULL,
+    fill = "Included in short form"
+  ) +
+  theme_classic() +
+  theme(strip.text = element_text(size = 8), axis.text = element_text(size = 7),
+        legend.position = "top")
+
+save_pdf(p_item_prevalence_color, "item_prevalence_by_domain_color", width = 6.69, height = 8.6)
+p_item_prevalence_color
+```
+
+## Item prevalence by domain (black-and-grey version)
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE, fig.height=8.6, fig.width=6.69}
+p_item_prevalence_bw <- ggplot(plot_df, aes(
+  x = pct_neg,
+  y = reorder(item_label, pct_neg),
+  fill = in_short
+)) +
+  geom_col() +
+  facet_wrap(~ domain, scales = "free_y", ncol = 3) +
+  scale_x_continuous(labels = percent_format(accuracy = 1)) +
+  scale_fill_manual(values = c("TRUE" = "black", "FALSE" = "grey75")) +
+  labs(
+    x = "Percent mothers who experienced event with negative valence",
+    y = NULL,
+    fill = "Included in short form"
+  ) +
+  theme_classic() +
+  theme(strip.text = element_text(size = 8), axis.text = element_text(size = 7),
+        legend.position = "top")
+
+save_pdf(p_item_prevalence_bw, "item_prevalence_by_domain_bw", width = 6.69, height = 8.6)
+p_item_prevalence_bw
+```
+
+
+## Which items contributing to most loss
+
+```{r, echo=FALSE, warning=FALSE,message=FALSE}
+item_domain_map <- tibble::enframe(items_long, name = "domain", value = "item") %>%
+  unnest(item) %>%
+  mutate(item = as.integer(item))
+
+short_items_vec <- unlist(items_short)
+
+item_domain_map <- item_domain_map %>%
+  mutate(in_short_form = item %in% short_items_vec)
+
+item_undercount <- item_level %>%
+  inner_join(item_domain_map, by = "item") %>%
+  semi_join(down_ids, by = "instance_id") %>%
+  filter(neg_item == TRUE) %>%   # item actually contributed stress
+  left_join(
+    domain_flags_short %>% rename(domain = domain),
+    by = c("instance_id", "domain")
+  ) %>%
+  mutate(
+    domain_captured_by_short = short_pos == TRUE,
+    item_caused_undercount = !domain_captured_by_short
+  ) %>%
+  group_by(domain, item, in_short_form) %>%
+  summarise(
+    n_neg = n(),
+    n_item_caused_undercount = sum(item_caused_undercount, na.rm = TRUE),
+    pct_item_caused_undercount = round(n_item_caused_undercount / n_neg * 100, 1),
+    .groups = "drop"
+  ) %>%
+  filter(in_short_form == "FALSE") %>%
+  dplyr::select(domain, item, n_item_caused_undercount, n_neg, pct_item_caused_undercount) %>%
+  arrange(desc(n_item_caused_undercount))
+
+item_undercount %>%
+  DT::datatable()
+```
+
+This table identifies which specific long-form items most often contributed to undercounting when they were not included in the short form.
+
+n_neg: number of times the item was endorsed as a negative event (among undercount cases)
+
+n_item_caused_undercount: number of those times where the domain containing the item was not captured by the short form
+
+## Top items driving undercounting (main table)
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+item_undercount %>%
+  arrange(desc(n_item_caused_undercount)) %>%
+  slice_head(n = 8) %>%
+  transmute(
+    Domain = domain,
+    Item = item,
+    `Times endorsed as negative` = n_neg,
+    `Times item alone caused undercount` = n_item_caused_undercount,
+    `% of endorsements causing undercount` = pct_item_caused_undercount
+  ) %>%
+  knitr::kable(align = c("l","c","c","c","c"))
+```
+
+
+# Comparison of Sum NDS Categories 
+
+## Percent in each category plot
+```{r, echo=FALSE, warning=FALSE,message=FALSE}
+cat_long_df <- paired_sum %>%
+  dplyr::select(instance_id,
+         sum_nds_category_long,
+         sum_nds_category_short) %>%
+  pivot_longer(
+    cols = c(sum_nds_category_long, sum_nds_category_short),
+    names_to = "form",
+    values_to = "category"
+  ) %>%
+  mutate(
+    form = recode(form,
+      sum_nds_category_long  = "Long (12 domains)",
+      sum_nds_category_short = "Short (11 domains)"
+    )
+  )
+
+cat_percents <- cat_long_df %>%
+  count(form, category) %>%
+  group_by(form) %>%
+  mutate(percent = n / sum(n)) %>%
+  ungroup()
+
+p_category_comparison <- ggplot(cat_percents, aes(x = category, y = percent, fill = form)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = percent_format()) +
+  labs(
+    x = "Sum NDS category",
+    y = "Percent of participants",
+    fill = "",
+    title = "Comparison of Sum NDS categories",
+    subtitle = "low: sum_nds <= 2 \nmoderate: sum_nds >= 3 & sum_nds <= 5 \nhigh: sum_nds >= 6"
+  ) +
+  theme_classic()
+
+save_pdf(p_category_comparison, "sum_nds_category_comparison", width = 7, height = 5)
+p_category_comparison
+```
+
+## joint distribution comparison table
+```{r, echo=FALSE, warning=FALSE,message=FALSE}
+table(
+  Long  = paired_sum$sum_nds_category_long,
+  Short = paired_sum$sum_nds_category_short
+)
+```
+
+Most discrepancies in Sum NDS category involved shifts from moderate to low or from high to moderate stress categories. Overall agreement was high though.
+
+## Weighted kappa for category agreement
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+kappa_df <- paired_sum %>%
+  filter(!is.na(sum_nds_category_long), !is.na(sum_nds_category_short)) %>%
+  mutate(
+    cat_long_num  = case_when(sum_nds_category_long  == "low" ~ 1, sum_nds_category_long  == "moderate" ~ 2, sum_nds_category_long  == "high" ~ 3),
+    cat_short_num = case_when(sum_nds_category_short == "low" ~ 1, sum_nds_category_short == "moderate" ~ 2, sum_nds_category_short == "high" ~ 3)
+  ) %>%
+  dplyr::select(cat_long_num, cat_short_num) %>%
+  as.matrix()
+
+kappa_results <- psych::cohen.kappa(kappa_df)
+print(kappa_results)
+```
+
+Unweighted kappa treats every disagreement (e.g., "low vs. moderate" and "low vs. high") as equally severe, which is not appropriate for ordinal categories. The weighted kappa above (equal and squared weighting) penalizes larger category shifts (e.g., high-to-low) more heavily than adjacent shifts (e.g., high-to-moderate), giving a more accurate summary of ordinal category agreement than the raw percent-agreement figure alone,
+
+# Analysis of daily max WBGT on Sum NDS category from short form
+
+To test how the changes in Sum NDS and the associated categories might affect analyses, I tried running the DLNM analysis with daily maximum WBGT (main result from paper). 
+
+```{r, echo=FALSE, warning=FALSE,message=FALSE}
+
+# load selected temp data
+era5 <- read_csv(here("data", "GRAPHS-ERA5-CHIRPS", "GRAPHS-ERA5-Heatstress-Tw-1991missing.csv")) %>%
+  filter(date > as.Date("2013-01-01")) %>%
+  mutate(community = case_when(community == "AKORA/AT" ~ "AKORA",
+                               TRUE ~ community)) %>%
+  mutate(wbgt_delta = max_wbgt - min_wbgt)
+
+# load in precip data 
+precip <- read_csv("/Users/lewiswhite/CHAP_columbia/Wellcome_Trust_MH/data/GRAPHS-ERA5-CHIRPS/GRAPHS-CHIRPS-Precip.csv") 
+
+precip_clean <- precip %>%
+  dplyr::select(community, date, precip) %>%
+  filter(date > as.Date("2013-01-01")) %>%
+  mutate(date = lubridate::ymd(date),
+         month = lubridate::month(date))%>%
+  mutate(community = case_when(community == "AKORA/AT" ~ "AKORA",
+                               TRUE ~ community))
+
+# check definition of rainy season 
+precip_summary <- precip_clean %>%
+  group_by(month) %>%
+  summarise(total_precip = sum(precip))
+
+
+# load selected temp data
+WBGT_daily_max <- era5 %>%
+  dplyr::select(community, date, max_wbgt)  # select relevant columns
+
+WBGT_daily_mean <- era5 %>%
+  dplyr::select(community, date, mean_wbgt)  # select relevant columns
+
+WBGT_daily_min <- era5 %>%
+  dplyr::select(community, date, min_wbgt)  # select relevant columns
+
+```
+
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+### LOAD THE CRYSIS DATA
+
+## CRYSIS data
+crisis_simple <- crisis_recode_short_form %>%
+  mutate(
+    quessetdt = sprintf("%04d", quessetdt),
+    quessetdt = sub("(\\d{2})(\\d{2})", "\\1:\\2", quessetdt),
+    survey_datetime = as.POSIXct(paste(quessetd, quessetdt), format = "%Y-%m-%d %H:%M")
+  ) %>%
+  dplyr::select(
+    mstudyid,
+    fin_events:survey_datetime,
+    datdeliv:survey_pre_post_birth,
+    gestage_days, date_conception,
+    married, wealthindex, age, bmi, medlev, fan, pregchn
+  ) %>%
+  # drop these only if present
+  dplyr::select(-any_of(c("crireadneg", "cridrugneg", "cripdrugneg", "crikidneg"))) %>%
+  mutate(
+    month_delivery = lubridate::month(datdeliv),
+    season_delivery = case_when(
+      month_delivery %in% c(4,5,6,7,8,9,10) ~ "wet",
+      month_delivery %in% c(1,2,3,11,12) ~ "dry",
+      TRUE ~ NA_character_
+    ),
+    married_bin = case_when(
+      married %in% c(1, 2) ~ "partnered",
+      married %in% c(3, 4, 5, 6) ~ "not_partnered",
+      TRUE ~ NA_character_
+    ) %>% factor(),
+    medlev_bin = case_when(
+      medlev == 1 ~ "None",
+      medlev == 2 ~ "Primary",
+      medlev %in% c(3, 4) ~ "≥ JHS",
+      TRUE ~ NA_character_
+    ) %>% factor(),
+    survey_date = as.Date(survey_datetime)
+  )
+
+
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+
+## Create Daily Lag Frame:
+max_gestation_days <- 210 ## Two weeks into third trimester. This was chosen to avoid post-survey exposure while keeping the full second trimester and sample size. Went two weeks into third trimester so estimates in second trimester more stable, as DLNMs uncertain at edge periods. 
+
+pre_conception_days <- 30
+
+crisis_dlnm_eligible <- crisis_simple %>%
+  filter(gestage_at_survey >= max_gestation_days) %>% # filter
+  filter(!is.na(bmi)) %>%
+  mutate(sum_nds_category = ordered(sum_nds_category, levels = c("low","moderate","high")))
+
+```
+
+## Trimester-average ordinal logistic regressions (short form)
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+# Trimester and entire-pregnancy average temperature exposure, mirroring the
+# calc_custom_temp_avg() function from tables_and_figures_dlnm_wbgt_peer_rev_edits.Rmd,
+# trimmed to just the windows used in that paper's trimester-level models
+# (pre-conception, first/second/third trimester, entire pregnancy).
+calc_trimester_temp_avg <- function(stress_data, temp_data, metric) {
+  stress_data %>%
+    rowwise() %>%
+    mutate(
+      avg_temp_pre_conception = temp_data %>%
+        filter(community == vname, date >= date_conception - 30 & date < date_conception) %>%
+        summarise(mean_temp = mean(!!sym(metric), na.rm = TRUE)) %>%
+        pull(mean_temp),
+
+      avg_temp_first_trimester = temp_data %>%
+        filter(community == vname, date >= date_conception & date < date_conception + 98) %>%
+        summarise(mean_temp = mean(!!sym(metric), na.rm = TRUE)) %>%
+        pull(mean_temp),
+
+      avg_temp_second_trimester = {
+        x <- temp_data %>%
+          filter(community == vname, date >= date_conception + 98, date < date_conception + 196)
+        if (nrow(x) >= 30) mean(x[[metric]], na.rm = TRUE) else NA_real_
+      },
+
+      avg_temp_third_trimester = if (survey_date < datdeliv) {
+        x <- temp_data %>%
+          filter(community == vname, date >= date_conception + 196, date <= survey_date)
+        if (nrow(x) >= 30) mean(x[[metric]], na.rm = TRUE) else NA_real_
+      } else {
+        x <- temp_data %>%
+          filter(community == vname, date >= date_conception + 196, date <= datdeliv)
+        if (nrow(x) >= 30) mean(x[[metric]], na.rm = TRUE) else NA_real_
+      },
+
+      avg_temp_entire_pregnancy = temp_data %>%
+        filter(community == vname, date >= date_conception & date <= survey_date) %>%
+        summarise(mean_temp = mean(!!sym(metric), na.rm = TRUE)) %>%
+        pull(mean_temp)
+    ) %>%
+    ungroup()
+}
+
+trimester_metric <- "max_wbgt"
+stress_data_with_temp_short <- calc_trimester_temp_avg(crisis_dlnm_eligible, era5, trimester_metric)
+
+trimester_models_short <- list(
+  "Pre-Conception"   = polr(sum_nds_category ~ avg_temp_pre_conception   + age + bmi + wealthindex + pregchn + season_delivery + married_bin + medlev_bin, data = stress_data_with_temp_short, method = "logistic", na.action = na.omit, Hess = TRUE),
+  "First Trimester"  = polr(sum_nds_category ~ avg_temp_first_trimester  + age + bmi + wealthindex + pregchn + season_delivery + married_bin + medlev_bin, data = stress_data_with_temp_short, method = "logistic", na.action = na.omit, Hess = TRUE),
+  "Second Trimester" = polr(sum_nds_category ~ avg_temp_second_trimester + age + bmi + wealthindex + pregchn + season_delivery + married_bin + medlev_bin, data = stress_data_with_temp_short, method = "logistic", na.action = na.omit, Hess = TRUE),
+  "Third Trimester"  = polr(sum_nds_category ~ avg_temp_third_trimester  + age + bmi + wealthindex + pregchn + season_delivery + married_bin + medlev_bin, data = stress_data_with_temp_short, method = "logistic", na.action = na.omit, Hess = TRUE),
+  "Entire Pregnancy" = polr(sum_nds_category ~ avg_temp_entire_pregnancy + age + bmi + wealthindex + pregchn + season_delivery + married_bin + medlev_bin, data = stress_data_with_temp_short, method = "logistic", na.action = na.omit, Hess = TRUE)
+)
+
+trimester_results_short <- lapply(trimester_models_short, function(m) broom::tidy(m, conf.int = TRUE)) %>%
+  bind_rows(.id = "model") %>%
+  filter(str_starts(term, "avg_temp")) %>%
+  # polr's summary() does not return p-values by default (it leaves the choice of
+  # reference distribution to the user); we use the standard normal approximation
+  # on the Wald (t) statistic, appropriate given the sample size here.
+  mutate(p.value = 2 * pnorm(abs(statistic), lower.tail = FALSE))
+
+trimester_results_short
+```
+
+## Trimester-average ordinal logistic regressions (long form, for comparison)
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+# Long-form equivalent of the short-form pipeline above, reusing the same
+# calc_trimester_temp_avg() function so both forms go through identical logic --
+# only the source data (crisis_recode vs crisis_recode_short_form) differs.
+crisis_simple_long <- crisis_recode %>%
+  mutate(
+    quessetdt = sprintf("%04d", quessetdt),
+    quessetdt = sub("(\\d{2})(\\d{2})", "\\1:\\2", quessetdt),
+    survey_datetime = as.POSIXct(paste(quessetd, quessetdt), format = "%Y-%m-%d %H:%M")
+  ) %>%
+  dplyr::select(
+    mstudyid, vname, sum_nds_category, survey_datetime,
+    datdeliv, gestage_at_survey, gestage_days, date_conception,
+    married, wealthindex, age, bmi, medlev, fan, pregchn
+  ) %>%
+  mutate(
+    month_delivery = lubridate::month(datdeliv),
+    season_delivery = case_when(
+      month_delivery %in% c(4,5,6,7,8,9,10) ~ "wet",
+      month_delivery %in% c(1,2,3,11,12) ~ "dry",
+      TRUE ~ NA_character_
+    ),
+    married_bin = case_when(
+      married %in% c(1, 2) ~ "partnered",
+      married %in% c(3, 4, 5, 6) ~ "not_partnered",
+      TRUE ~ NA_character_
+    ) %>% factor(),
+    medlev_bin = case_when(
+      medlev == 1 ~ "None",
+      medlev == 2 ~ "Primary",
+      medlev %in% c(3, 4) ~ "≥ JHS",
+      TRUE ~ NA_character_
+    ) %>% factor(),
+    survey_date = as.Date(survey_datetime)
+  )
+
+crisis_dlnm_eligible_long <- crisis_simple_long %>%
+  filter(gestage_at_survey >= max_gestation_days) %>%
+  filter(!is.na(bmi)) %>%
+  mutate(sum_nds_category = ordered(sum_nds_category, levels = c("low","moderate","high")))
+
+stress_data_with_temp_long <- calc_trimester_temp_avg(crisis_dlnm_eligible_long, era5, trimester_metric)
+
+trimester_models_long <- list(
+  "Pre-Conception"   = polr(sum_nds_category ~ avg_temp_pre_conception   + age + bmi + wealthindex + pregchn + season_delivery + married_bin + medlev_bin, data = stress_data_with_temp_long, method = "logistic", na.action = na.omit, Hess = TRUE),
+  "First Trimester"  = polr(sum_nds_category ~ avg_temp_first_trimester  + age + bmi + wealthindex + pregchn + season_delivery + married_bin + medlev_bin, data = stress_data_with_temp_long, method = "logistic", na.action = na.omit, Hess = TRUE),
+  "Second Trimester" = polr(sum_nds_category ~ avg_temp_second_trimester + age + bmi + wealthindex + pregchn + season_delivery + married_bin + medlev_bin, data = stress_data_with_temp_long, method = "logistic", na.action = na.omit, Hess = TRUE),
+  "Third Trimester"  = polr(sum_nds_category ~ avg_temp_third_trimester  + age + bmi + wealthindex + pregchn + season_delivery + married_bin + medlev_bin, data = stress_data_with_temp_long, method = "logistic", na.action = na.omit, Hess = TRUE),
+  "Entire Pregnancy" = polr(sum_nds_category ~ avg_temp_entire_pregnancy + age + bmi + wealthindex + pregchn + season_delivery + married_bin + medlev_bin, data = stress_data_with_temp_long, method = "logistic", na.action = na.omit, Hess = TRUE)
+)
+
+trimester_results_long <- lapply(trimester_models_long, function(m) broom::tidy(m, conf.int = TRUE)) %>%
+  bind_rows(.id = "model") %>%
+  filter(str_starts(term, "avg_temp")) %>%
+  mutate(p.value = 2 * pnorm(abs(statistic), lower.tail = FALSE))
+
+trimester_results_long
+```
+
+## Side-by-side comparison: long vs. short form trimester coefficients
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+trimester_comparison <- bind_rows(
+  trimester_results_long %>% mutate(form = "Long form"),
+  trimester_results_short %>% mutate(form = "Short form")
+) %>%
+  mutate(model = factor(model, levels = c("Pre-Conception","First Trimester","Second Trimester","Third Trimester","Entire Pregnancy"))) %>%
+  dplyr::select(form, model, estimate, std.error, conf.low, conf.high, p.value) %>%
+  arrange(model, form)
+
+trimester_comparison %>%
+  knitr::kable(digits = 3)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=4, fig.width=7}
+p_trimester_coef_color <- ggplot(trimester_comparison, aes(x = model, y = estimate, color = form)) +
+  geom_point(position = position_dodge(width = 0.4), size = 2.5) +
+  geom_errorbar(aes(ymin = conf.low, ymax = conf.high), position = position_dodge(width = 0.4), width = 0.15) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(
+    x = NULL,
+    y = "Coefficient (log-odds per unit WBGT)",
+    color = NULL
+  ) +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+save_pdf(p_trimester_coef_color, "trimester_coefficients_color", width = 6.69, height = 3.82)
+p_trimester_coef_color
+```
+
+## Trimester coefficient comparison (black-and-white version)
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=4, fig.width=7}
+p_trimester_coef_bw <- ggplot(trimester_comparison, aes(x = model, y = estimate, shape = form)) +
+  geom_point(position = position_dodge(width = 0.4), size = 3, color = "black") +
+  geom_errorbar(aes(ymin = conf.low, ymax = conf.high), position = position_dodge(width = 0.4), width = 0.15, color = "black") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  scale_shape_manual(values = c("Long form" = 16, "Short form" = 1)) + # 16 = filled circle, 1 = open circle
+  labs(
+    x = NULL,
+    y = "Coefficient (log-odds per unit WBGT)",
+    shape = NULL
+  ) +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+save_pdf(p_trimester_coef_bw, "trimester_coefficients_bw", width = 6.69, height = 3.82)
+p_trimester_coef_bw
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+
+# Function to process temperature data for the selected metric
+process_temperature_data <- function(era5_data, metric) {
+  era5_data %>%
+    dplyr::select(community, date, !!sym(metric)) %>%
+    rename(temp_metric = !!sym(metric)) %>%
+    distinct()
+}
+
+# Process temp data
+temp_data_clean <- process_temperature_data(era5_data = era5, metric = "max_wbgt")
+
+
+
+# Generate lags relative to conception
+create_conception_aligned_lags <- function(df, temp_df) {
+  df %>%
+    dplyr::select(mstudyid, vname, date_conception) %>%
+    rowwise() %>%
+    mutate(day_relative = list(-pre_conception_days:max_gestation_days),
+           date = list(date_conception + day_relative)) %>%
+    unnest(c(day_relative, date)) %>%
+    left_join(temp_df, by = c("vname" = "community", "date" = "date"))  # join temp
+}
+
+
+temp_lags_long <- create_conception_aligned_lags(crisis_dlnm_eligible, temp_data_clean)
+
+# Step 4: Pivot to wide format (like DLNM expects)
+temperature_lags_wide <- temp_lags_long %>%
+  dplyr::select(mstudyid, date_conception, day_relative, temp_metric) %>%
+  pivot_wider(
+    names_from = day_relative,
+    values_from = temp_metric,
+    names_prefix = "day_"
+  ) %>%
+  left_join(crisis_dlnm_eligible %>% dplyr::select(mstudyid, sum_nds_category, age, bmi, wealthindex, pregchn, season_delivery, married_bin, medlev_bin), by = "mstudyid") %>%
+  filter(!is.na(day_0))
+
+temp_data_matrix <- temperature_lags_wide %>%
+  dplyr::select(starts_with("day_")) %>%
+  as.matrix()
+
+```
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# set up DLNM model parameters, fit model, and get predictions
+
+## SET UP PARAMS
+
+# predictor DLNM model parameters -- captures the relationship between the predictor variable (temp) and the outcome
+var_arg = list(fun = "ns", df = 4) # smooth cubic polynomial (degree = 3) between the boundary knots
+
+# lag DLNM model parameters -- captures the lagged effects of the predictor variable (temp) over time.
+lag_arg = list(fun = "ns", df = 3) # smooth cubic polynomial (degree = 3) between the boundary knots 
+
+# cross-basis matrix for DLNM
+cb = crossbasis(temp_data_matrix, lag = c(0, ncol(temp_data_matrix) - 1), argvar = var_arg, arglag = lag_arg) # basis for the predictor and lag 
+
+# ordered logistic regression model
+model_polr <- polr(
+  formula = sum_nds_category ~ cb + age + bmi + wealthindex + season_delivery + pregchn + married_bin + medlev_bin,
+  data = temperature_lags_wide,
+  method = "logistic",
+  Hess = TRUE
+)
+
+
+
+# GET PREDICTIONS (in reference to median temp)
+temp_median <- round(median(as.vector(temp_data_matrix)), 1) # centering value (median). 
+crysis_temp_median <- temp_median
+
+# generate predictions for a DLNM, set centering value as the median of all temperatures
+cpred = crosspred(cb, 
+                  model_polr, 
+                  ci.level = 0.95, # 95% confidence intervals calculated around predicted values
+                  cen = temp_median, # predictions are relative to this baseline temperature.
+                  by = 0.1) # predictions are generated at intervals of 0.1 units of temperature
+
+
+# 
+# par(mar = c(4.8, 5.6, 2.2, 6.2))  # bottom, left, top, right
+# 
+# plot(cpred, "contour",
+#      xlab = "Daily maximum WBGT (°C)",
+#      ylab = "Days relative to conception (0 = 30 days preconception)",
+#      key.title = title(main = "Change in \nlog odds", cex.main = 0.8))
+
+```
+
+## Long-form DLNM (for side-by-side comparison with Figure 1)
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE}
+# Identical pipeline to the short-form DLNM above, applied to crisis_dlnm_eligible_long
+# (built in the trimester-model section), so the two models are directly comparable.
+temp_lags_long_lf <- create_conception_aligned_lags(crisis_dlnm_eligible_long, temp_data_clean)
+
+temperature_lags_wide_long <- temp_lags_long_lf %>%
+  dplyr::select(mstudyid, date_conception, day_relative, temp_metric) %>%
+  pivot_wider(names_from = day_relative, values_from = temp_metric, names_prefix = "day_") %>%
+  left_join(crisis_dlnm_eligible_long %>% dplyr::select(mstudyid, sum_nds_category, age, bmi, wealthindex, pregchn, season_delivery, married_bin, medlev_bin), by = "mstudyid") %>%
+  filter(!is.na(day_0))
+
+temp_data_matrix_long <- temperature_lags_wide_long %>%
+  dplyr::select(starts_with("day_")) %>%
+  as.matrix()
+
+cb_long <- crossbasis(temp_data_matrix_long, lag = c(0, ncol(temp_data_matrix_long) - 1), argvar = var_arg, arglag = lag_arg)
+
+model_polr_long <- polr(
+  formula = sum_nds_category ~ cb_long + age + bmi + wealthindex + season_delivery + pregchn + married_bin + medlev_bin,
+  data = temperature_lags_wide_long,
+  method = "logistic",
+  Hess = TRUE
+)
+
+temp_median_long <- round(median(as.vector(temp_data_matrix_long)), 1)
+
+cpred_long <- crosspred(cb_long, model_polr_long, ci.level = 0.95, cen = temp_median_long, by = 0.1)
+```
+
+## Side-by-side comparison: long vs. short form DLNM contour plots
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=6, fig.width=13}
+# plot.crosspred(..., "contour") computes its color levels internally via
+# pretty(x$matfit, 20) using ONLY that model's own predictions -- it ignores any
+# zlim passed by the user. To get a genuinely shared color scale across the two
+# panels (needed for a fair visual comparison), we replicate dlnm's own
+# level/color logic manually using the combined range of both models.
+noeff <- 0
+shared_levels <- pretty(c(cpred$matfit, cpred_long$matfit), 20)
+col1 <- colorRampPalette(c("blue", "white"))
+col2 <- colorRampPalette(c("white", "red"))
+shared_col <- c(col1(sum(shared_levels < noeff)), col2(sum(shared_levels > noeff)))
+
+plot_shared_contour <- function(cp, main) {
+  filled.contour(
+    x = cp$predvar, y = dlnm:::seqlag(cp$lag, cp$bylag), z = cp$matfit,
+    col = shared_col, levels = shared_levels,
+    xlab = "Daily maximum WBGT (°C)", ylab = "Days relative to conception (0 = 30 days preconception)",
+    main = main,
+    key.title = title(main = "Change in\nlog odds", cex.main = 0.8)
+  )
+}
+
+# filled.contour() calls layout() internally, which resets par(mfrow) -- so
+# combining two filled.contour panels requires rendering each to its own file
+# and compositing them afterward, rather than plotting directly into one device.
+tmp_long <- tempfile(fileext = ".png")
+tmp_short <- tempfile(fileext = ".png")
+
+png(tmp_long, width = 7, height = 6, units = "in", res = 200)
+plot_shared_contour(cpred_long, "Long form")
+dev.off()
+
+png(tmp_short, width = 7, height = 6, units = "in", res = 200)
+plot_shared_contour(cpred, "Short form")
+dev.off()
+
+render_dlnm_contour <- function() {
+  # grid.arrange() already calls grid.newpage() internally, so an extra
+  # manual call here would create a blank leading page when captured to a
+  # multi-page-aware device like pdf() (knitr's HTML capture only keeps the
+  # last page either way, which is why this wasn't visible before).
+  gridExtra::grid.arrange(
+    grid::rasterGrob(png::readPNG(tmp_long)),
+    grid::rasterGrob(png::readPNG(tmp_short)),
+    ncol = 2
+  )
+}
+
+pdf(file.path(fig_dir, "dlnm_contour_long_vs_short.pdf"), width = 13, height = 6)
+render_dlnm_contour()
+dev.off()
+
+render_dlnm_contour()
+```
+
+The two panels share an identical color scale, so contour intensity is directly comparable between forms. 
+
+
+
+```{r, echo=FALSE, message = FALSE, warning=FALSE, fig.height=9, fig.width=10}
+plot_lag_effect_for_percentile <- function(cpred, percentile, temp_data_matrix, temp_median,
+                                           xlab = "Days Relative to Conception (0 = 30 Days Before)",
+                                           ylab = "Change in Log Odds of Higher Stress Category",
+                                           main = NULL, tag = NULL) {
+  # nearest value on cpred grid
+  temp_value <- round(quantile(as.vector(temp_data_matrix), percentile/100, na.rm=TRUE), 1)
+  row_vals <- as.numeric(rownames(cpred$matfit))
+  idx <- which.min(abs(row_vals - temp_value))
+  used_val <- row_vals[idx]
+
+  matfit <- cpred$matfit[idx, ]; matlow <- cpred$matlow[idx, ]; mathigh <- cpred$mathigh[idx, ]
+  names(matfit) <- names(matlow) <- names(mathigh) <- sub("^lag", "", names(matfit))
+  lags <- as.numeric(names(matfit))
+
+  if (is.null(main)) {
+    main <- paste0("Effect of ", used_val, "°C (", percentile, "th) vs median (", temp_median, "°C)")
+  }
+
+  plot(lags, matfit, type="l", lwd=2,
+       ylim=range(c(matlow, mathigh), na.rm=TRUE),
+       xlab=xlab, ylab=ylab, main=main)
+  polygon(c(lags, rev(lags)), c(mathigh, rev(matlow)),
+          col=rgb(0,0,0,0.2), border=NA)
+  abline(h=0, lty=2)
+
+  if (!is.null(tag)) mtext(tag, side=3, adj=0, line=0.2, font=2, cex=1.1)
+
+  invisible(invisible(NULL))
+}
+
+
+# Plot for 1st, 25th, 75th, and 99th percentiles
+render_percentile_panels <- function() {
+  par(mfrow = c(2, 2), mar = c(4.8, 5.6, 2.2, 2.2))
+  plot_lag_effect_for_percentile(cpred, 1,  temp_data_matrix, temp_median)
+  plot_lag_effect_for_percentile(cpred, 25, temp_data_matrix, temp_median)
+  plot_lag_effect_for_percentile(cpred, 75, temp_data_matrix, temp_median)
+  plot_lag_effect_for_percentile(cpred, 99, temp_data_matrix, temp_median)
+  par(mfrow = c(1, 1))
+}
+
+pdf(file.path(fig_dir, "percentile_lag_effects_short_form.pdf"), width = 10, height = 9)
+render_percentile_panels()
+dev.off()
+
+render_percentile_panels()
+```
+
+The results are generally similar, with 25th percentile daily max WBGT associated with decreased odds of stress for much of gestation and 99th percentile daily max WBGT associated with increased odds of stress later in gestation.
+
+## Figure 1 replication: long vs. short form, side by side
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.height=8.66, fig.width=6.69}
+# Reproduces the exact panel-building logic from Figure 1 of
+# tables_and_figures_dlnm_wbgt_peer_rev_edits.Rmd (slice_df / make_slice_panel_or),
+# applied to both the long-form (published) and short-form (this comparison) models,
+# so the two are shown side by side on identical axes/styling.
+ordinal <- function(n){
+  if (n %% 100L %in% c(11L,12L,13L)) return(paste0(n,"th"))
+  c("th","st","nd","rd","th")[pmin(5, (n %% 10L)+1)] |> (\(suf) paste0(n, suf))()
+}
+
+slice_df <- function(cp, percentile, exposure_matrix, center_val){
+  at_val <- as.numeric(quantile(as.vector(exposure_matrix), percentile/100, na.rm = TRUE))
+  rows   <- as.numeric(rownames(cp$matfit))
+  idx    <- which.min(abs(rows - at_val))
+  used   <- rows[idx]
+  fit  <- cp$matfit[idx, ]; low <- cp$matlow[idx, ]; high <- cp$mathigh[idx, ]
+  lags <- if (all(grepl("^lag", names(fit)))) as.numeric(sub("^lag","",names(fit))) else seq_along(fit)-1
+  tibble(lag = lags, OR = exp(fit), OR_low = exp(low), OR_high = exp(high),
+         used_val = used, center_val = center_val, pct = percentile)
+}
+
+make_slice_panel_or <- function(df, letter = NULL){
+  # ann_sub (percentile temp) and letter are only passed in for the left
+  # (long-form) panel -- both columns in a row share the same percentile and
+  # temperature value, so showing them on the right panel too was redundant.
+  # ann_sub is centered at day 90 (independent of the letter's position,
+  # which stays pinned to the left edge) rather than crowding next to it.
+  ann_sub <- sprintf("%.1f°C (%s)", df$used_val[1], ordinal(df$pct[1]))
+  p <- ggplot(df, aes(lag, OR)) +
+    geom_ribbon(aes(ymin = OR_low, ymax = OR_high), alpha = 0.20) +
+    geom_line(linewidth = 0.8) +
+    geom_hline(yintercept = 1, linetype = 2) +
+    scale_x_continuous(limits = c(0, 250), breaks = c(0,60,120,180,240),
+                        labels = c("-30","30","90","150","210")) +
+    geom_vline(xintercept = 30, linetype = 3, color = "black", linewidth = 0.4) +
+    coord_cartesian(clip = "off") +
+    theme_classic(base_size = 12) +
+    theme(plot.margin = margin(10,12,6,12), plot.title = element_blank(),
+          axis.title.x = element_blank(), axis.title.y = element_blank(),
+          axis.text = element_text(size = 11.5, color = "black"))
+
+  if (!is.null(letter)) {
+    p <- p +
+      annotate("text", x = -Inf, y = Inf, label = letter, hjust = -0.5, vjust = 0.75, fontface = "bold", size = 5) +
+      annotate("text", x = 90, y = Inf, label = ann_sub, hjust = 0.5, vjust = 1.5, size = 3.5)
+  }
+  p
+}
+
+build_row <- function(percentile, letter) {
+  # Letter + percentile temp only on the left (long-form) panel -- both
+  # panels in a row are the same percentile, so repeating it on the right
+  # was redundant.
+  long_panel  <- make_slice_panel_or(slice_df(cpred_long, percentile, temp_data_matrix_long, temp_median_long), letter)
+  short_panel <- make_slice_panel_or(slice_df(cpred,      percentile, temp_data_matrix,      temp_median),      NULL)
+  long_panel | short_panel
+}
+
+row_A <- build_row(1,  "A")
+row_B <- build_row(25, "B")
+row_C <- build_row(75, "C")
+row_D <- build_row(99, "D")
+
+# Stacked 4 rows (one per percentile) x 2 cols (long form left, short form
+# right, per Figure 4 caption) instead of the original 15in-wide side-by-side
+# layout, which exceeded BMC's 170mm max figure width.
+# wrap_elements() is required at each nesting level below -- without it,
+# patchwork flattens the whole nested grid into one flat sequence of
+# top-level panels (e.g. 4 rows + x_lab = 5), which conflicts with the
+# 2-length heights/widths vectors used to size the label strips.
+
+# Single "Long form" / "Short form" column headers, once at the top -- BMC
+# requires figure keys to live in the graphic itself, not only in the
+# caption, so the left/right distinction can't rely solely on the legend
+# text ("comparing the long-form (left) and short-form (right)").
+long_hdr  <- wrap_elements(grid::textGrob("Long form",  gp = grid::gpar(fontsize = 11, fontface = "bold")))
+short_hdr <- wrap_elements(grid::textGrob("Short form", gp = grid::gpar(fontsize = 11, fontface = "bold")))
+col_headers <- long_hdr | short_hdr
+
+body <- wrap_elements(col_headers / row_A / row_B / row_C / row_D +
+  plot_layout(heights = c(2, 10, 10, 10, 10)))
+
+# One shared x-axis label (bottom) and y-axis label (left), instead of
+# repeating "Days Relative to Conception..." under all 4 rows or "Odds
+# Ratio..." next to all 4 rows -- which didn't fit and wasn't necessary
+# since the axis is identical across every panel.
+y_lab <- wrap_elements(grid::textGrob("Odds Ratio (higher stress category)", rot = 90, gp = grid::gpar(fontsize = 11)))
+x_lab <- wrap_elements(grid::textGrob("Days Relative to Conception (0 = 30 Days Before)", gp = grid::gpar(fontsize = 11)))
+
+body_with_xlab <- wrap_elements(body / x_lab + plot_layout(heights = c(40, 1)))
+
+p_fig1_combined <- (y_lab | body_with_xlab) +
+  plot_layout(widths = c(1, 40), guides = "collect")
+save_pdf(p_fig1_combined, "figure1_replication_long_vs_short", width = 6.69, height = 8.66)
+p_fig1_combined
+```
+
+This reproduces Figure 1 from the long-form paper alongside the equivalent short-form-derived model, using identical panel construction, percentile selection, and axis scaling. The direction and approximate timing of effects are preserved across forms for all four percentiles, including the key finding that odds of higher stress rise well above 1 later in gestation at the 99th percentile (Panel D) in both forms.
+
+### Overall thoughts
+
+The short-form CRYSIS-R gives slightly lower Sum NDS scores (about 1 domain lower on average), but it lines up well with the long form in terms of who is relatively more vs. less stressed (Spearman ρ = 0.89). The DLNM heat–stress results also appear similar using the short-form categories. With these in mind, I think the benefits (in survey time reduction) of using the short form survey outweigh the the relatively small loss of information from the short form. 
+
+

@@ -24,14 +24,15 @@ library(broom)
 library(MASS)
 library(brant) # test proportional odds assumption for ordinal logistic regression
 library(gt)
+library(patchwork)
 # source in code to load and clean data
 
 ## override mass::select and use dplyr as default
 select <- dplyr::select 
 
-source(here("clean_stress_data.R")) # pss_recode and crisis_recode and the output datasets of interest
+source(here("data_cleaning", "clean_stress_data.R")) # pss_recode and crisis_recode and the output datasets of interest
 
-source(here("load_actigraphy_data.R")) # actigraphy_simple_full is dataset of interest
+source(here("data_cleaning", "clean_actigraphy_data.R")) # actigraphy_simple_full is dataset of interest
 
 
 # load selected temp data
@@ -42,6 +43,9 @@ era5 <- read_csv(here("data", "GRAPHS-ERA5-CHIRPS", "GRAPHS-ERA5-Heatstress-Tw-1
 # load selected temp data
 WBGT_daily_max <- era5 %>%
   dplyr::select(community, date, max_wbgt)  # select relevant columns
+
+WBGT_daily_mean <- era5 %>%
+  dplyr::select(community, date, mean_wbgt)  # select relevant columns
 
 WBGT_daily_min <- era5 %>%
   dplyr::select(community, date, min_wbgt)  # select relevant columns
@@ -106,6 +110,7 @@ pss_simple <- pss_recode %>%
 #focus on surveys before pregnancy 
   filter(survey_pre_post_birth == "pre_delivery") %>%
   filter(term_at_survey != "second_trimester")
+
 
 ```
 
@@ -254,9 +259,6 @@ To further investigate the relationship between WBGT and perceived stress scores
 
 ```{r, echo=FALSE, message = FALSE, warning=FALSE}
 ## SET UP THE DATA -- find temps over custom periods of interest
-
-
-
 
 # Function to process temperature data for the selected metric
 process_temperature_data <- function(era5_data, metric) {
@@ -600,6 +602,7 @@ crisis_simple <- crisis_recode %>%
   mutate(survey_date = as.Date(survey_datetime))  # Extract the date part of survey_datetime
 
 
+
 calc_custom_temp_avg <- function(stress_data, temp_data, metric) {
   stress_data %>%
     rowwise() %>%
@@ -842,7 +845,7 @@ The regression analysis explores the association between wet bulb globe temperat
 
 Actigraphy data were collected from 156 participants, with some contributing data from multiple studies conducted at two follow-up periods: 4 and 8 years after birth. These studies included single-night (n = 48) and multinight (n = 52) recordings at year 4, as well as single-night (n = 4) and multinight (n = 80) recordings at year 8. For this analysis, data were combined from the four actigraphy studies.
 
-To evaluate the relationship between heat exposure and sleep, actigraphy data were paired with daily maximum WBGT values specific to each participant's community. The mean WBGT was calculated for each participant over their actigraphy study period. One temperature outlier (18.7°C) was excluded due to its high leverage on the model. Additionally, six participants without matching community climate data were removed, resulting in a final dataset of 149 unique participants.
+To evaluate the relationship between heat exposure and sleep, actigraphy data were paired with daily maximum WBGT values specific to each participant's community. The mean WBGT was calculated for each participant over their actigraphy study period. One temperature outlier (18.7°C) was excluded due to its high leverage on the models. Additionally, six participants without matching community climate data were removed, resulting in a final dataset of 149 unique participants.
 
 A linear regression model was employed to examine the association between average WBGT and total sleep time (TST), providing insights into the impact of heat on sleep quantity.
 
